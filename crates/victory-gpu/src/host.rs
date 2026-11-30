@@ -2150,6 +2150,63 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+const UPLOAD_BUCKET_MAX: u64 = 4 << 20;
+const UPLOAD_POOL_MOST: u64 = 64 << 20;
+const UPLOAD_POOL_LOW: u64 = 16 << 20;
+
+fn upload_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Pooled per-copy upload/shared buffers no command list holds (`[upload, shared]`).
+static SPARE_UPLOADS: Mutex<[Spare<Chunk>; 2]> = Mutex::new([Spare::new(), Spare::new()]);
+
+fn take_upload(host: &Host, bucket: u64, shared: bool) -> Option<Chunk> {
+    if let Some(chunk) = SPARE_UPLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())[usize::from(shared)]
+        .take(bucket)
+    {
+        return Some(chunk);
+    }
+    let (buffer, data) = if shared {
+        host.shared_buffer(bucket)?
+    } else {
+        host.upload_buffer(bucket)?
+    };
+    name(&buffer, || format!("pooled list upload {bucket:#x}"));
+    Some(Chunk {
+        buffer,
+        data: data as usize,
+    })
+}
+
+fn give_uploads(uploads: Vec<(Chunk, u64, bool)>) {
+    if uploads.is_empty() || !upload_pool() {
+        return;
+    }
+    let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+        UPLOAD_POOL_MOST
+    } else {
+        UPLOAD_POOL_LOW
+    };
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, bucket, shared) in uploads {
+            if references(&chunk.buffer) != 1 {
+                freed.push(chunk);
+                continue;
+            }
+            if let Some(rejected) = spare[usize::from(shared)].give(chunk, bucket, limit) {
+                freed.push(rejected);
+            }
+        }
+    }
+    drop(freed);
+}
+
 /// Lets go of the scratch chunks kept idle, when the system is short of
 /// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
 fn trim_spare_chunks() {
@@ -2445,6 +2502,7 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
+    poolable_uploads: Vec<(Chunk, u64, bool)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -6618,7 +6676,15 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        let poolable_uploads = {
+            let mut deferred = self.deferred();
+            let mut old = std::mem::take(&mut *deferred);
+            let poolable = std::mem::take(&mut old.poolable_uploads);
+            drop(deferred);
+            drop(old);
+            poolable
+        };
+        give_uploads(poolable_uploads);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7290,8 +7356,19 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let shared = card_steps::stage() > 1;
+        if upload_pool() && size <= UPLOAD_BUCKET_MAX {
+            let bucket = size.max(4096).next_power_of_two();
+            let chunk = take_upload(host, bucket, shared)?;
+            let buffer = chunk.buffer.clone();
+            let data = chunk.data as *mut u8;
+            let mut deferred = self.deferred();
+            deferred.hold_upload(buffer.clone(), bucket);
+            deferred.poolable_uploads.push((chunk, bucket, shared));
+            return Some((buffer, data));
+        }
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let (buffer, data) = if shared { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))

@@ -197,6 +197,11 @@ impl LoadedImage {
         &self.info
     }
 
+    /// File name of the mapped cached image (e.g. `victory-image-....dll`).
+    pub fn file_name(&self) -> Option<&str> {
+        self.path.file_name()?.to_str()
+    }
+
     /// Address of an export of the image, if it has one by that name.
     pub fn export(&self, name: &str) -> Option<usize> {
         let name = CString::new(name).ok()?;

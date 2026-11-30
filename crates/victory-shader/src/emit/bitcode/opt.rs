@@ -60,6 +60,9 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Restrict raw buffer loads to the components actually read. Opt-in and
+/// keyed in the shader cache; requires DEAD to determine live consumers.
+pub const NARROW_RAW: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
@@ -244,7 +247,7 @@ impl Module {
             }
         }
         if passes & DEAD != 0 {
-            self.drop_dead();
+            self.drop_dead(passes & NARROW_RAW != 0);
         }
     }
 
@@ -1015,7 +1018,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    fn drop_dead(&mut self, narrow_raw: bool) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -1046,6 +1049,9 @@ impl Module {
                 mark(&mut live, &mut work, v)
             });
         }
+        if narrow_raw {
+            self.narrow_raw_loads(&live);
+        }
         for (b, blk) in self.blocks.iter_mut().enumerate() {
             if reached[b] {
                 blk.body.retain(|&i| live[i as usize]);
@@ -1057,6 +1063,39 @@ impl Module {
         }
         self.drop_unused_functions();
         self.drop_unused_tables();
+    }
+
+    /// Based on fxceless/victory-fork 0a40a00a. Only narrow loads whose
+    /// complete result is used solely by extracts of data components.
+    fn narrow_raw_loads(&mut self, live: &[bool]) {
+        let mut most: HashMap<u32, Option<u32>> = HashMap::new();
+        let loads: Vec<u32> = (0..self.insts.len() as u32)
+            .filter(|&i| live[i as usize] && matches!(&self.insts[i as usize].op, Op::Call(f, args)
+                if args.len() == 6 && self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad")))
+            .collect();
+        for &i in &loads { most.insert(i, Some(0)); }
+        for (i, inst) in self.insts.iter().enumerate() {
+            if !live[i] { continue; }
+            match &inst.op {
+                Op::Extract(V::Inst(src), n) if most.contains_key(src) => {
+                    let entry = most.get_mut(src).unwrap();
+                    *entry = match *entry { Some(m) if *n <= 3 => Some(m.max(*n)), _ => None };
+                }
+                op => for_each_operand(op, |v| {
+                    if let V::Inst(src) = v && let Some(entry) = most.get_mut(&src) { *entry = None; }
+                }),
+            }
+        }
+        for i in loads {
+            let Some(Some(m)) = most.get(&i).copied() else { continue };
+            let want = (1u8 << (m + 1)) - 1;
+            let Op::Call(_, args) = &self.insts[i as usize].op else { continue };
+            let V::Const(c) = args[4] else { continue };
+            let Const::Int(old) = self.consts[c as usize].1 else { continue };
+            if (old as u8) & want != want || old as u8 == want { continue; }
+            let mask = self.i8(want);
+            if let Op::Call(_, args) = &mut self.insts[i as usize].op { args[4] = mask; }
+        }
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.
@@ -1222,6 +1261,47 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_raw_loads_preserves_status_and_respects_opt_in() {
+        fn run(passes: u32) -> (i64, i64) {
+            let mut m = Module::default();
+            let (i32t, i8t, f32t, void) = (m.int(32), m.int(8), m.float(), m.void());
+            let ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+            let fty = m.func_ty(ret, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+            m.ptr(fty);
+            let load = m.function("dx.op.rawBufferLoad.f32", fty, Some(Attr::ReadOnly), false);
+            let sty = m.func_ty(void, vec![f32t]);
+            m.ptr(sty);
+            let store = m.function("dx.op.store", sty, Some(Attr::NoUnwind), false);
+            let main_ty = m.func_ty(void, vec![]);
+            m.ptr(main_ty);
+            m.function("main", main_ty, None, true);
+            let b = m.new_block();
+            let (op, zero, four, all) = (m.i32(139), m.i32(0), m.i32(4), m.i8(15));
+            let narrowed = m.call(b, load, vec![op, zero, zero, zero, all, four]);
+            let kept = m.call(b, load, vec![op, zero, four, zero, all, four]);
+            for (r, n) in [(narrowed, 0), (narrowed, 1), (kept, 0)] {
+                let x = m.extract(b, r, n);
+                m.call(b, store, vec![x]);
+            }
+            let status = m.extract(b, kept, 4);
+            let as_f = m.cast(b, Cast::Bitcast, status, f32t);
+            m.call(b, store, vec![as_f]);
+            m.terminate(b, Term::Ret);
+            m.optimise(passes);
+            let mask = |v: V| {
+                let V::Inst(i) = v else { unreachable!() };
+                let Op::Call(_, args) = &m.insts[i as usize].op else { unreachable!() };
+                let V::Const(c) = args[4] else { unreachable!() };
+                let Const::Int(k) = m.consts[c as usize].1 else { unreachable!() };
+                k
+            };
+            (mask(narrowed), mask(kept))
+        }
+        assert_eq!(run(DEAD), (15, 15));
+        assert_eq!(run(DEAD | NARROW_RAW), (3, 15));
+    }
 
     /// `main` with one block and a function of each kind of effect.
     struct Kit {

@@ -580,7 +580,7 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Passes after which every buffer slot of the heap was looked at again.
-const HEAP_ROUND: u64 = 16;
+const HEAP_ROUND: u64 = 32;
 
 /// Whether the slots looked at again for no write are a part of them at
 /// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
@@ -648,9 +648,31 @@ impl<T> HeapRanges<T> {
     }
 }
 
+fn append_changed_slots(slots: &mut Vec<u32>, changed: Vec<u32>) {
+    let partition_len = slots.len();
+    for index in changed {
+        if slots[..partition_len].binary_search(&index).is_err() {
+            slots.push(index);
+        }
+    }
+}
+
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::{append_changed_slots, HEAP_ROUND, HeapRanges};
+
+    #[test]
+    fn changed_slots_do_not_repeat_partition_slots() {
+        let mut slots = vec![2, 6, 10];
+        append_changed_slots(&mut slots, vec![2, 4, 6, 8, 10]);
+        assert_eq!(slots, vec![2, 6, 10, 4, 8]);
+        let mut empty = Vec::new();
+        append_changed_slots(&mut empty, vec![3, 7]);
+        assert_eq!(empty, vec![3, 7]);
+        let mut unchanged = vec![2, 6];
+        append_changed_slots(&mut unchanged, vec![]);
+        assert_eq!(unchanged, vec![2, 6]);
+    }
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
@@ -876,7 +898,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
         ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
-        slots.extend(changed);
+        append_changed_slots(&mut slots, changed);
         slots
     } else {
         changed
@@ -2480,10 +2502,11 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            let view = heap.handle(index).and_then(crate::descriptor::view);
+            if let Some(View::Placed(false, resource, desc)) = &view {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let first = crate::resource::first_mip(&desc);
-                let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                let first = crate::resource::first_mip(desc);
+                let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -2510,9 +2533,9 @@ impl State {
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
-            if let Some(View::Shader(object, _)) = heap.handle(index).and_then(crate::descriptor::view)
-                && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
+            if let Some(View::Shader(object, _)) = &view
+                && crate::resource::buffer_bytes(*object as This).is_none()
+                && !crate::resource::title_fills(*object as This)
             {
                 host.texture_slot_done(index, write, None);
                 continue;
@@ -3457,22 +3480,18 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
-            selected.sort_unstable();
-            selected.dedup();
+            let mut selected: Few<u32, 16> = Few::default();
+            for index in &group.indexed {
+                let constant = self.user_value(
+                    compute,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                // The shader adds i32 byte offsets and shifts by 5.
+                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+            }
+            selected.sort_and_dedup();
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
@@ -3516,7 +3535,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in &*selected {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -4039,13 +4058,10 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
+        if !matches!(kind, DRAW | INDEXED | DISPATCH | MESH) || !has_host_signature(kind, stride) {
             why("no host signature");
             return false;
-        };
+        }
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
@@ -4162,16 +4178,16 @@ impl State {
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
-        unsafe {
+        let _ = with_host_signature(kind, stride, |signature| unsafe {
             list.list.ExecuteIndirect(
-                &signature,
+                signature,
                 max,
                 &bounded,
                 at,
                 counter.as_ref().map(|(s, _)| &s.buffer),
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
-        };
+            );
+        });
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -4234,7 +4250,7 @@ mod thread_tests {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+fn host_signature_global(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4267,6 +4283,33 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     let signature = signature?;
     made.push(((kind, stride), signature.clone()));
     Some(signature)
+}
+
+fn with_host_signature<R>(
+    kind: u32,
+    stride: u32,
+    f: impl FnOnce(&ID3D12CommandSignature) -> R,
+) -> Option<R> {
+    thread_local! {
+        static LOCAL: std::cell::RefCell<Vec<((u32, u32), ID3D12CommandSignature)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    LOCAL.with(|cell| {
+        {
+            let cache = cell.borrow();
+            if let Some((_, s)) = cache.iter().find(|(k, _)| *k == (kind, stride)) {
+                return Some(f(s));
+            }
+        }
+        let s = host_signature_global(kind, stride)?;
+        let out = f(&s);
+        cell.borrow_mut().push(((kind, stride), s));
+        Some(out)
+    })
+}
+
+fn has_host_signature(kind: u32, stride: u32) -> bool {
+    with_host_signature(kind, stride, |_| ()).is_some()
 }
 
 /// Gets what a shader reads or writes through a view ready: buffer data
@@ -4346,6 +4389,26 @@ impl<T, const N: usize> std::ops::Deref for Few<T, N> {
 impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     fn deref_mut(&mut self) -> &mut [T] {
         if self.many.is_empty() { &mut self.few[..self.len] } else { &mut self.many }
+    }
+}
+
+impl<T: Ord, const N: usize> Few<T, N> {
+    fn sort_and_dedup(&mut self) {
+        if self.many.is_empty() {
+            let slice = &mut self.few[..self.len];
+            slice.sort_unstable();
+            let mut write = 0usize;
+            for read in 0..slice.len() {
+                if write == 0 || slice[read] != slice[write - 1] {
+                    slice.swap(write, read);
+                    write += 1;
+                }
+            }
+            self.len = write;
+        } else {
+            self.many.sort_unstable();
+            self.many.dedup();
+        }
     }
 }
 

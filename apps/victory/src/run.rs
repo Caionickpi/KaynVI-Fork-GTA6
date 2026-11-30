@@ -186,6 +186,13 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if execute {
+        for (_, dll) in &dlls {
+            if let Some(dll_name) = dll.file_name() {
+                let size = dll.info().size_of_image as usize;
+                // SAFETY: the DLL image stays mapped, and nothing of it has run yet.
+                unsafe { victory_loader::write_sites::apply_asked(dll_name, dll.base(), size) };
+            }
+        }
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
@@ -470,6 +477,11 @@ impl LateDlls {
                         dll.base()
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
+                    if let Some(dll_name) = dll.file_name() {
+                        let size = dll.info().size_of_image as usize;
+                        // SAFETY: the DLL image was just mapped and bound; its DllMain has not run yet.
+                        unsafe { victory_loader::write_sites::apply_asked(dll_name, dll.base(), size) };
+                    }
                     set_image_path(dll.base(), &self.title_dir.join(name));
                 }
                 // Visible before their `DllMain`s run, which may load more.

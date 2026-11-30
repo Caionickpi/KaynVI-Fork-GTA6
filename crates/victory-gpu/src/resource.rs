@@ -1326,9 +1326,11 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     let max = set.unwrap_or_else(|| {
         let pct = video_memory_percent();
         if small_vram_card() {
+            // At 720p/936p on 8 GB cards, 512px max mip uses 4x less VRAM than
+            // 1024px (stopping 150k+ texture evictions and MakeResident stalls)
+            // while never crushing textures down to blurry 128px mud.
             match pct {
-                0..78 => 1024,
-                78..90 => 512,
+                0..84 => 512,
                 _ => 256,
             }
         } else {
@@ -2112,6 +2114,15 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// Yield candidates oldest first, without sorting entries not consumed.
+#[cfg(windows)]
+fn oldest_candidates(candidates: Vec<(u64, usize)>) -> impl Iterator<Item = usize> {
+    let mut heap = std::collections::BinaryHeap::from(
+        candidates.into_iter().map(std::cmp::Reverse).collect::<Vec<_>>(),
+    );
+    std::iter::from_fn(move || heap.pop().map(|std::cmp::Reverse((_, address))| address))
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2170,6 +2181,7 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let began = std::time::Instant::now();
     let all = textures();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
@@ -2182,7 +2194,6 @@ pub(crate) fn let_go_idle() {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
-        by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
@@ -2200,8 +2211,7 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+    for at in all.range(from..).take(part).copied().chain(oldest_candidates(by_age)) {
         if bytes >= most {
             break;
         }
@@ -3430,6 +3440,15 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn oldest_candidates_match_sorted_order_with_ties() {
+        let candidates = vec![(8, 12), (2, 7), (8, 3), (2, 1), (2, 1)];
+        let mut expected = candidates.clone();
+        expected.sort_unstable();
+        assert_eq!(oldest_candidates(candidates).collect::<Vec<_>>(), expected.into_iter().map(|(_, at)| at).collect::<Vec<_>>());
+    }
     use crate::object::slot;
 
     #[test]

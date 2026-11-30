@@ -791,9 +791,14 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+        let small = 8 << 30;
+        let large = small + 1;
+        assert_eq!(spares(Some([small, small * 84 / 100, 0, 0]), true), 4);
+        assert_eq!(spares(Some([large, large * 84 / 100, 0, 0]), true), SPARE_KEPT);
+        let at_limit = (small * 85).div_ceil(100);
+        assert_eq!(spares(Some([small, at_limit - 1, 0, 0]), true), 4);
+        assert_eq!(spares(Some([small, at_limit, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([large, 0, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }
 
