@@ -225,7 +225,16 @@ fn cached_by(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
+    let effective_build = match victory_shader::emit::water_patch_salt(container) {
+        Some(salt) => {
+            let mut h = blake3::Hasher::new();
+            h.update(build);
+            h.update(&salt);
+            *h.finalize().as_bytes()
+        }
+        None => *build,
+    };
+    let input = [&effective_build[..], container].concat();
     let converter = Translate {
         translate,
         source,

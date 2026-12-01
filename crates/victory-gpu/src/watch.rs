@@ -358,6 +358,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
 /// furthest end of it and those before it: whether one holds a range is
 /// found in a few steps. Each refresh asked it two or three times, through
 /// all of the ranges (10,000 refreshes a frame, a few hundred ranges).
+#[derive(Clone)]
 struct Ahead {
     ranges: Vec<(usize, usize)>,
     most: Vec<usize>,
@@ -606,6 +607,69 @@ impl Asking {
     fn hold_all() -> Asking {
         Asking::hold(0, usize::MAX)
     }
+}
+
+/// Whether `guard_ahead` holds only the view ranges it guards rather than
+/// all memory (`VICTORY_ASK_HOLD_ALL=1`: holds everything).
+fn hold_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_HOLD_ALL").is_none_or(|v| v != "1"))
+}
+
+/// Page ranges held in [`ASKING`] together until dropped.
+struct Askings(Vec<(usize, usize)>);
+
+impl Askings {
+    /// `ranges`: page ranges in order, none touching another ([`merged`]).
+    fn hold(ranges: Vec<(usize, usize)>) -> Askings {
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
+            held = waited(0, || {
+                let mut held = held;
+                while held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&ranges);
+        Askings(ranges)
+    }
+
+    fn hold_or_all(ranges: Vec<(usize, usize)>) -> Result<Askings, Asking> {
+        if hold_pages() { Ok(Askings::hold(ranges)) } else { Err(Asking::hold_all()) }
+    }
+}
+
+impl Drop for Askings {
+    fn drop(&mut self) {
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        for range in &self.0 {
+            if let Some(i) = held.iter().position(|r| r == range) {
+                held.swap_remove(i);
+            }
+        }
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
+fn overlaps(ranges: &[(usize, usize)], a: usize, b: usize) -> bool {
+    let i = ranges.partition_point(|&(_, end)| end <= a);
+    ranges.get(i).is_some_and(|&(start, _)| start < b)
+}
+
+fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
 }
 
 impl Drop for Asking {
@@ -1049,6 +1113,102 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     spent.next("asking: the rest");
     ask_rest(ranges, true);
     spent.end();
+}
+
+/// Whether a submission begins its one write-watch asking on a helper thread
+/// in parallel with submission setup (`VICTORY_ASK_FIRST=1`; requires [`once`]).
+pub(crate) fn first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("write watch: submission asking begun in parallel (VICTORY_ASK_FIRST=1)");
+        }
+        on
+    })
+}
+
+/// A submission's parallel asking begun by [`ask_first`].
+pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+
+impl AskedFirst {
+    /// Waits until the parallel asking finishes.
+    pub(crate) fn wait(self) {
+        let done = &*self.0;
+        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*made {
+            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Begins [`ask_once`] on a dedicated high-priority helper thread (`victory-ask`)
+/// so it overlaps with submission preparation steps.
+pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+    type Job = Box<dyn FnOnce() + Send>;
+    static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
+    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let told = done.clone();
+    let job: Job = Box::new(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        told.1.notify_all();
+    });
+    let thread = THREAD.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("victory-ask".into())
+            .spawn(move || {
+                crate::cores::keep_helper_on_fast_cores("victory-ask");
+                if std::env::var_os("VICTORY_HELPER_PRIORITY").is_none() {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    // SAFETY: sets only this helper thread's scheduling priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                }
+                jobs.into_iter().for_each(|job| job());
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match thread {
+        Some(send) => {
+            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+                (job.0)();
+            }
+        }
+        None => job(),
+    }
+    AskedFirst(done)
+}
+
+/// Checks whether any ranges in `ranges` were missed by [`ask_first`] (e.g. from
+/// card-step lists or unheld spans) and asks only for the remainder.
+pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
+    if !once() {
+        return false;
+    }
+    let held = {
+        let j = journal();
+        j.kept.then(|| j.ahead.clone())
+    };
+    let Some(held) = held else {
+        ask_once(ranges);
+        return true;
+    };
+    let all_held = ranges.iter().all(|&(start, end)| {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        start >= end
+            || published(start, end)
+            || refused_as_view(start, end)
+            || held.holds(first, last)
+    });
+    if all_held {
+        return false;
+    }
+    ask_rest(ranges, false);
+    true
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -2815,6 +2975,75 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(written)
 }
 
+/// Whether a submission guards the view memory its lists refresh in one go on its
+/// thread, after its one asking ([`guard_ahead`]; `VICTORY_GUARD_BATCH=0`: off).
+fn guard_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_BATCH").is_none_or(|v| v != "0"))
+}
+
+/// Guards the view ranges `(start, end)` a submission refreshes in one batch on
+/// the submitting thread, notes written blocks in the journal, and publishes
+/// them so worker refreshes find them clean without lock contention.
+pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !guard_batch()
+        || !light()
+        || *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
+    {
+        return;
+    }
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    {
+        let j = journal();
+        pieces.retain(|&(first, last)| !j.ahead.holds(first, last));
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    install();
+    {
+        let of = |g: &Guards, first: usize| g.protected.contains(first) || g.absent.contains(first);
+        if port_guard() {
+            let g = guards_timed_shared();
+            pieces.retain(|&(first, _)| {
+                PROTECTED.any(first, first + 1) || VIEWS.any(first, first + 1) || of(&g, first)
+            });
+        } else {
+            let g = guards_timed();
+            pieces.retain(|&(first, _)| PROTECTED.any(first, first + 1) || of(&g, first));
+        }
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    let blocks = merged(pieces);
+    let _held = Askings::hold_or_all(blocks.clone());
+    let mut written = Vec::new();
+    for &(first, last) in &blocks {
+        if let Some(w) = guard(first * PAGE, last * PAGE) {
+            written.extend(w);
+        }
+    }
+    if !written.is_empty() {
+        if port_journal() {
+            let batch: Vec<(usize, u16)> = written.iter().map(|&p| (p, WHOLE)).collect();
+            let _ = note_shared(&batch);
+        } else {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for &page in &written {
+                j.notes.note(page, WHOLE, now);
+            }
+        }
+        publish(&written);
+    }
+}
+
 /// The rest of [`guard`] with renderer port #6: the lock shared, and a
 /// block's claim held while its state changes. What a fault opens meanwhile
 /// is opened before or after the block's state is looked at and changed,
@@ -3657,6 +3886,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::shadow::write_combined_freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

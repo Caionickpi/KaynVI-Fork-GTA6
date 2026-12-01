@@ -25,9 +25,32 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Bytes of a block; pieces of more than half of one are not pooled (with
-/// blocks made ahead, [`ahead`]: of more than one).
+/// Bytes of a block (default test size); runtime uses [`block_bytes`].
+#[cfg_attr(not(test), allow(dead_code))]
 const BLOCK: u64 = 64 << 20;
+
+/// Block size in bytes for texture and staging pools (`VICTORY_POOL_BLOCK_MB`,
+/// 8..=64 MiB; defaults to 24 MiB on <= 8 GiB VRAM cards to cut fragmentation,
+/// 64 MiB on larger cards).
+fn block_bytes() -> u64 {
+    #[cfg(test)]
+    {
+        BLOCK
+    }
+    #[cfg(not(test))]
+    {
+        static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *SIZE.get_or_init(|| {
+            let default_mb = if crate::resource::small_vram_card() { 24 } else { 64 };
+            let mb = std::env::var("VICTORY_POOL_BLOCK_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(default_mb)
+                .clamp(8, 64);
+            mb << 20
+        })
+    }
+}
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -148,12 +171,30 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    /// The tightest place for `len` bytes at a multiple of `align`: the free
+    /// range with the least left over after the alignment, the lowest such on
+    /// a tie; an exact fit ends the look.
+    fn place(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in self.0.iter() {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+            if at + len > start + size {
+                continue;
+            }
+            let leftover = start + size - at - len;
+            if leftover == 0 {
+                return Some((start, size, at));
+            }
+            if best.is_none_or(|(left, ..)| leftover < left) {
+                best = Some((leftover, start, size, at));
+            }
+        }
+        best.map(|(_, start, size, at)| (start, size, at))
+    }
+
+    /// Takes the tightest place for `len` bytes at a multiple of `align`.
+    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let (start, size, at) = self.place(len, align)?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -208,6 +249,9 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
+    /// Bytes of the pieces resting: free in the blocks, but not to be taken
+    /// until each has rested ([`REST`]).
+    resting_bytes: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -218,7 +262,14 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            resting_bytes: 0,
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -237,9 +288,10 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
+        let block_sz = block_bytes();
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 { block_sz } else { block_sz / 2 } {
             return None;
         }
         self.rested(now);
@@ -275,7 +327,7 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(block_sz)).count();
             if empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
@@ -310,11 +362,12 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(block_bytes()), used_to: 0, made, since: crate::host::now_ms() });
         i
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
+        self.resting_bytes += piece.len;
         self.resting.push_back((now + REST, piece));
     }
 
@@ -327,14 +380,16 @@ impl<B: Clone> Pool<B> {
     /// [`Pool::rested`] with at most `limit` empty blocks kept; `sweep`: the
     /// empty blocks are looked at even if no piece came back.
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        let block_sz = block_bytes();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
         {
             self.resting.pop_front();
+            self.resting_bytes -= piece.len;
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
-                any |= block.free.whole(BLOCK);
+                any |= block.free.whole(block_sz);
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -343,7 +398,7 @@ impl<B: Clone> Pool<B> {
             self.spare = most;
             let mut spare = 0;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if block.as_ref().is_some_and(|b| b.free.whole(block_sz)) {
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -374,15 +429,19 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// Bytes of the texture blocks no texture holds and no piece lies resting
+/// in: the card's memory in use by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    let pool = lock(&TEXTURES);
+    (pool.blocks() as u64 * block_bytes())
+        .saturating_sub(HELD.load(Ordering::Relaxed))
+        .saturating_sub(pool.resting_bytes)
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let mb = block_bytes() >> 20;
+    [lock(&TEXTURES).blocks() as u64 * mb, lock(&STAGING).blocks() as u64 * mb]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -409,7 +468,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+        let (buffer, data) = host.upload_buffer(block_bytes())?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
@@ -631,9 +690,19 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+/// The private data of a texture cut from a block ([`give_back_with`]).
+const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was cut from a block (a placed resource), not an
+/// allocation of its own: only those may get an aliasing barrier.
+pub(crate) fn pooled(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a size query of private data, nothing written but `size`.
+    unsafe { texture.GetPrivateData(&KEY, &mut size, None) }.is_ok()
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -675,10 +744,11 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    let block_sz = block_bytes();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block_sz,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
@@ -710,7 +780,7 @@ pub(crate) unsafe fn texture(
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, block_sz);
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();

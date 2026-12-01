@@ -86,6 +86,20 @@ pub fn run(
     } else {
         victory_loader::load(&prepared, &images)?
     };
+    if execute && fsr.is_none() && victory_hle::modules::fidelityfx::fsr_fg_asked() {
+        let ffx_dir = cfg
+            .fidelityfx_dir
+            .clone()
+            .unwrap_or_else(victory_hle::modules::fidelityfx::fsr_fg_dir);
+        if let Err(err) = victory_hle::modules::fidelityfx::use_host_dir(&ffx_dir) {
+            tracing::warn!(
+                folder = %ffx_dir.display(),
+                error = %err,
+                "FSR 3.1 frame generation: PC FidelityFX upscaler unavailable; title upscaler kept"
+            );
+        }
+        let _ = victory_hle::modules::fidelityfx::init_fsr_fg(&ffx_dir);
+    }
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in

@@ -252,6 +252,21 @@ pub fn serving() -> bool {
     HOST.get().is_some()
 }
 
+/// Whether `VICTORY_FSR_FRAMEGEN=1` is requested.
+pub fn fsr_fg_asked() -> bool {
+    victory_gpu::fsr_fg::asked_from_env()
+}
+
+/// Folder holding AMD's FidelityFX DX12 DLLs.
+pub fn fsr_fg_dir() -> std::path::PathBuf {
+    victory_gpu::fsr_fg::dir_from_env()
+}
+
+/// Initializes native AMD FSR 3.1 frame generation from `dir`.
+pub fn init_fsr_fg(dir: &Path) -> bool {
+    victory_gpu::fsr_fg::init(dir)
+}
+
 fn load(dir: &Path) -> Result<(Host, String), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
@@ -678,6 +693,8 @@ fn record_dispatch(
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
     let mut backing_extents = [None; 7];
+    let mut depth_tex = None;
+    let mut motion_tex = None;
     for (index, r) in dispatch.resources.iter_mut().enumerate() {
         if r.resource.is_null() {
             continue;
@@ -723,6 +740,15 @@ fn record_dispatch(
             );
             return PARAMETER;
         }
+        if index == 1
+            && let Some(w) = wanted
+        {
+            depth_tex = Some((texture.clone(), w));
+        } else if index == 2
+            && let Some(w) = wanted
+        {
+            motion_tex = Some((texture.clone(), w));
+        }
         r.resource = texture.as_raw();
         textures.push(texture);
     }
@@ -735,6 +761,26 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        if victory_gpu::fsr_fg::active()
+            && let (Some(depth), Some(motion)) = (depth_tex, motion_tex)
+        {
+            victory_gpu::fsr_fg::note_upscale(
+                depth,
+                motion,
+                victory_gpu::fsr_fg::FsrCamera {
+                    render: dispatch.render_size,
+                    output: output_size,
+                    jitter: dispatch.jitter,
+                    motion_scale: dispatch.motion_scale,
+                    near: f32::from_bits(dispatch.settings[5]),
+                    far: f32::from_bits(dispatch.settings[6]),
+                    fov_y: f32::from_bits(dispatch.settings[7]),
+                    reset: (dispatch.settings[4] & 0xff) != 0,
+                    flags: ctx.creation.description.flags,
+                },
+                f32::from_bits(dispatch.settings[2]).max(1.0),
+            );
+        }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,

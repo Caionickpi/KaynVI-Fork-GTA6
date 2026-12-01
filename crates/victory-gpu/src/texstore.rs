@@ -24,7 +24,7 @@
 //! A texture shown wrong would be one of two such. Files are never trimmed.
 
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -99,8 +99,52 @@ struct Store {
     kept: Mutex<HashMap<u128, Arc<Vec<u8>>>>,
     kept_bytes: AtomicU64,
     jobs: Mutex<mpsc::SyncSender<Job>>,
+    reads: Option<Mutex<ReadQueue>>,
     /// Contents given to it this run (digests of whole textures).
     seen: Mutex<std::collections::HashSet<u128>>,
+}
+
+struct ReadQueue {
+    send: mpsc::SyncSender<u128>,
+    pending: std::collections::HashSet<u128>,
+}
+
+static READ_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+fn read_queue() -> Option<Mutex<ReadQueue>> {
+    if !crate::switch::on("VICTORY_TEXTURE_STORE_ASYNC_READ") || kept_limit() == 0 {
+        return None;
+    }
+    let (send, receive) = mpsc::sync_channel(8);
+    std::thread::Builder::new()
+        .name("texture store reader".into())
+        .spawn(move || {
+            for blob in receive {
+                let Some(store) = store() else { continue };
+                let started = std::time::Instant::now();
+                let room = kept_limit().saturating_sub(store.kept_bytes.load(Relaxed));
+                if room != 0 && !crate::residency::pressured()
+                    && let Ok(mut file) = std::fs::File::open(store.folder.join(format!("{blob:032x}.lv")))
+                    && let Ok(meta) = file.metadata()
+                    && (1..=room).contains(&meta.len())
+                {
+                    let mut bytes = vec![0; meta.len() as usize];
+                    if file.read_exact(&mut bytes).is_ok() && matches!(file.read(&mut [0]), Ok(0)) {
+                        STATS[4].fetch_add(1, Relaxed);
+                        retain_blob(store, blob, &Arc::new(bytes));
+                    }
+                }
+                let elapsed = started.elapsed();
+                if elapsed.as_millis() >= 100 {
+                    tracing::info!(ms = elapsed.as_millis() as u64, "slow texture cache prefetch");
+                }
+                if let Some(reads) = &store.reads {
+                    reads.lock().unwrap_or_else(|e| e.into_inner()).pending.remove(&blob);
+                }
+            }
+        })
+        .ok()?;
+    Some(Mutex::new(ReadQueue { send, pending: Default::default() }))
 }
 
 /// Since the start: entries found at startup, textures kept, keys asked,
@@ -182,6 +226,7 @@ fn store() -> Option<&'static Store> {
                 kept: Mutex::new(HashMap::new()),
                 kept_bytes: AtomicU64::new(0),
                 jobs: Mutex::new(send),
+                reads: read_queue(),
                 seen: Mutex::new(std::collections::HashSet::new()),
             })
         })
@@ -310,6 +355,16 @@ pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u
     let kept = store.kept.lock().unwrap_or_else(|e| e.into_inner()).get(&entry.blob).cloned();
     let bytes = match kept {
         Some(bytes) => bytes,
+        None if store.reads.is_some() => {
+            if !crate::residency::pressured() && store.kept_bytes.load(Relaxed) < kept_limit() {
+                let mut queue = store.reads.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+                if !queue.pending.contains(&entry.blob) && queue.send.try_send(entry.blob).is_ok() {
+                    queue.pending.insert(entry.blob);
+                    READ_DEFERRED.fetch_add(1, Relaxed);
+                }
+            }
+            return None;
+        }
         None => {
             let bytes = Arc::new(std::fs::read(store.folder.join(format!("{:032x}.lv", entry.blob))).ok()?);
             STATS[4].fetch_add(1, Relaxed);
@@ -328,12 +383,13 @@ pub(crate) fn line() -> Option<String> {
     Some(format!(
         "texture store (VICTORY_TEXTURE_STORE), since the start: {at_start} keys from earlier runs, {kept} textures kept \
          ({} MB written, {} MB held in memory), {asked} first views from a smaller level asked, {found} found ({read} read \
-         from the folder), {} host copies made whole from it; writer {} MiB reserved, {} refused by byte budget",
+         from the folder), {} host copies made whole from it; writer {} MiB reserved, {} refused by byte budget; {} disk reads deferred",
         written >> 20,
         store.kept_bytes.load(Relaxed) >> 20,
         PREFILLED.load(Relaxed),
         WRITER_BYTES.load(Relaxed) >> 20,
-        WRITER_REFUSED.load(Relaxed)
+        WRITER_REFUSED.load(Relaxed),
+        READ_DEFERRED.load(Relaxed)
     ))
 }
 

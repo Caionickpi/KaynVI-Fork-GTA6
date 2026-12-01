@@ -410,13 +410,36 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+mod water_light_writers;
+mod water_tile_append;
+
+/// Cache salt for the three Wave32-patched water shaders so only those three
+/// invalidate prior cached translations when running on a 32-lane GPU.
+pub fn water_patch_salt(container: &[u8]) -> Option<[u8; 4]> {
+    if lower::host_max_wave() != 32 {
+        return None;
+    }
+    let c = Container::parse(container).ok()?;
+    let patched = c.digest == water_tile_append::CONTAINER_ID
+        || c.digest == water_light_writers::TILED
+        || c.digest == water_light_writers::LOCAL_LIGHTS;
+    patched.then(|| {
+        [
+            1,
+            u8::from(water_tile_append::on()),
+            u8::from(water_tile_append::local_plain()),
+            u8::from(water_light_writers::on()),
+        ]
+    })
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -428,6 +451,18 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // The water's tile lists, a slot per lane on hosts of 32-lane waves ([`water_tile_append`]).
+    if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
+        if water_tile_append::on() {
+            water_tile_append::rewrite(&mut native)?;
+        }
+        if water_tile_append::local_plain() {
+            water_tile_append::local_to_plain(&mut native)?;
+        }
+    }
+    if lower::host_max_wave() == 32 && water_light_writers::on() {
+        water_light_writers::rewrite(&c.digest, &mut native);
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
