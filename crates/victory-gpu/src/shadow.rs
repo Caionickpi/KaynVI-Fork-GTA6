@@ -1069,10 +1069,11 @@ fn snapshot_parts_pairwise(
     inside: impl Fn((usize, usize)) -> (usize, usize),
 ) -> Vec<(usize, usize)> {
     let mut parts = vec![range];
+    let mut rest = Vec::new();
     for &span in pending {
         let (a, e) = inside(span);
-        let mut rest = Vec::with_capacity(parts.len() + 1);
-        for (from, to) in parts {
+        rest.reserve(parts.len() + 1);
+        for (from, to) in parts.drain(..) {
             if e <= from || a >= to {
                 rest.push((from, to));
                 continue;
@@ -1084,7 +1085,7 @@ fn snapshot_parts_pairwise(
                 rest.push((e, to));
             }
         }
-        parts = rest;
+        std::mem::swap(&mut parts, &mut rest);
         if parts.is_empty() {
             break;
         }

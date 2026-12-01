@@ -9628,6 +9628,20 @@ impl Meter {
                         per_frame(6) / 1e3
                     );
                 }
+                let [local, shared] = host().map_or([None, None], Host::query_video_memory_groups);
+                let mib = |value: u64| value >> 20;
+                let ram = crate::switch::on("VICTORY_PROCESS_MEMORY_SAMPLE").then(ram_sample).flatten();
+                tracing::info!(
+                    local_used_mib = local.as_ref().map(|m| mib(m.CurrentUsage)),
+                    local_budget_mib = local.as_ref().map(|m| mib(m.Budget)),
+                    shared_used_mib = shared.as_ref().map(|m| mib(m.CurrentUsage)),
+                    shared_budget_mib = shared.as_ref().map(|m| mib(m.Budget)),
+                    process_working_set_mib = ram.map(|r| mib(r.0)),
+                    process_commit_mib = ram.map(|r| mib(r.1)),
+                    system_available_ram_mib = ram.map(|r| mib(r.2)),
+                    system_available_commit_mib = ram.map(|r| mib(r.3)),
+                    "DXGI memory sample alongside frame statistics"
+                );
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \

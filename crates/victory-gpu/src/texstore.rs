@@ -33,7 +33,47 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 pub(crate) const MIN_PREFIX: u64 = 32 << 10;
 /// Bytes of levels kept in memory at most (the rest is read from the folder
 /// when asked).
-const KEPT: u64 = 4 << 30;
+fn kept_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_STORE_RAM_MB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(4096)
+            .min(4096) << 20
+    })
+}
+
+/// Limits queued tiled payloads and reserves space for their detiled output.
+fn writer_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_STORE_WRITER_MB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map_or(u64::MAX, |mb| mb.saturating_mul(1 << 20))
+    })
+}
+
+static WRITER_BYTES: AtomicU64 = AtomicU64::new(0);
+static WRITER_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+struct WriterBytes(u64);
+
+impl WriterBytes {
+    fn reserve(bytes: u64) -> Option<Self> {
+        WRITER_BYTES
+            .fetch_update(Relaxed, Relaxed, |held| held.checked_add(bytes).filter(|&total| total <= writer_limit()))
+            .ok()?;
+        Some(Self(bytes))
+    }
+}
+
+impl Drop for WriterBytes {
+    fn drop(&mut self) {
+        WRITER_BYTES.fetch_sub(self.0, Relaxed);
+    }
+}
 
 /// A texture's shape: width, height, format, levels.
 pub(crate) type Shape = [u32; 4];
@@ -58,7 +98,7 @@ struct Store {
     index: Mutex<HashMap<Key, Entry>>,
     kept: Mutex<HashMap<u128, Arc<Vec<u8>>>>,
     kept_bytes: AtomicU64,
-    jobs: Mutex<mpsc::Sender<Job>>,
+    jobs: Mutex<mpsc::SyncSender<Job>>,
     /// Contents given to it this run (digests of whole textures).
     seen: Mutex<std::collections::HashSet<u128>>,
 }
@@ -104,7 +144,7 @@ fn store() -> Option<&'static Store> {
                 keys = index.len(),
                 "texture store: larger levels kept from earlier runs (VICTORY_TEXTURE_STORE)"
             );
-            let (send, receive) = mpsc::channel::<Job>();
+            let (send, receive) = mpsc::sync_channel::<Job>(8);
             let to = folder.clone();
             std::thread::Builder::new()
                 .name("texture store".into())
@@ -119,7 +159,7 @@ fn store() -> Option<&'static Store> {
                         let Some(store) = store() else {
                             continue;
                         };
-                        let Some((blob, bytes, keys)) = kept(store, job) else {
+                        let Some((blob, bytes, keys)) = kept(store, &job) else {
                             continue;
                         };
                         let path = to.join(format!("{blob:032x}.lv"));
@@ -175,12 +215,26 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     let Some(store) = store() else {
         return;
     };
+    if crate::residency::pressured() {
+        return;
+    }
     let blob = crate::texture::digest(tiled).0;
     if !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(blob) {
         return;
     }
-    let job = Job { shape, layout: layout.clone(), tiled: tiled.to_vec(), parts, blob };
-    let _ = store.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(job);
+    // Output ends at one of these offsets. Charge the largest possible prefix.
+    let output = parts.iter().map(|part| part.0).max().unwrap_or(0);
+    let charge = (tiled.len() as u64).saturating_add(output);
+    let Some(reservation) = WriterBytes::reserve(charge) else {
+        WRITER_REFUSED.fetch_add(1, Relaxed);
+        store.seen.lock().unwrap_or_else(|e| e.into_inner()).remove(&blob);
+        return;
+    };
+    let job = Job { shape, layout: layout.clone(), tiled: tiled.to_vec(), parts, blob, _reservation: reservation };
+    if store.jobs.lock().unwrap_or_else(|e| e.into_inner()).try_send(job).is_err() {
+        // A full queue must not make the render thread wait or mark this texture cached.
+        store.seen.lock().unwrap_or_else(|e| e.into_inner()).remove(&blob);
+    }
 }
 
 /// A texture to keep ([`keep`]).
@@ -190,13 +244,16 @@ struct Job {
     tiled: Vec<u8>,
     parts: Vec<(u64, u32, u32)>,
     blob: u128,
+    _reservation: WriterBytes,
 }
 
 /// [`keep`]'s work, on the store's thread: the levels detiled as the host
 /// lays them out, the keys, memory, and what goes to the folder.
-fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)>)> {
-    let Job { shape, layout, tiled, parts, blob } = job;
-    let keys = key_levels(&layout, shape[3]);
+fn kept(store: &Store, job: &Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)>)> {
+    let Job { shape, layout, parts, blob, .. } = job;
+    let (shape, blob) = (*shape, *blob);
+    let tiled = &job.tiled;
+    let keys = key_levels(layout, shape[3]);
     let &(top, _) = keys.iter().max_by_key(|(k, _)| *k)?;
     let end = parts.get(top as usize)?.0 as usize;
     let made: Vec<Key> = keys
@@ -215,7 +272,7 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
     for (i, &(at, pitch, rows)) in parts.iter().take(top as usize).enumerate() {
         let (at, pitch, rows) = (at as usize, pitch as usize, rows as usize);
         let len = (pitch * rows).min(end.saturating_sub(at));
-        layout.detile(&tiled, i as u32, 0, &mut levels[at..at + len], pitch, len).ok()?;
+        layout.detile(tiled, i as u32, 0, &mut levels[at..at + len], pitch, len).ok()?;
     }
     let bytes = Arc::new(levels);
     let entries: Vec<(Key, Entry)> = made.into_iter().map(|k| (k, Entry { blob, levels: k.level })).collect();
@@ -225,12 +282,18 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
             index.insert(*k, *e);
         }
     }
-    if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
-        store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
-        store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(blob, bytes.clone());
-    }
+    retain_blob(store, blob, &bytes);
     STATS[1].fetch_add(1, Relaxed);
     Some((blob, bytes, entries))
+}
+
+fn retain_blob(store: &Store, blob: u128, bytes: &Arc<Vec<u8>>) {
+    let mut kept = store.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let size = bytes.len() as u64;
+    if !kept.contains_key(&blob) && size <= kept_limit().saturating_sub(store.kept_bytes.load(Relaxed)) {
+        kept.insert(blob, bytes.clone());
+        store.kept_bytes.fetch_add(size, Relaxed);
+    }
 }
 
 /// The larger levels of a texture of `shape` first viewed from `level`,
@@ -250,10 +313,7 @@ pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u
         None => {
             let bytes = Arc::new(std::fs::read(store.folder.join(format!("{:032x}.lv", entry.blob))).ok()?);
             STATS[4].fetch_add(1, Relaxed);
-            if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
-                store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
-                store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.blob, bytes.clone());
-            }
+            retain_blob(store, entry.blob, &bytes);
             bytes
         }
     };
@@ -268,10 +328,12 @@ pub(crate) fn line() -> Option<String> {
     Some(format!(
         "texture store (VICTORY_TEXTURE_STORE), since the start: {at_start} keys from earlier runs, {kept} textures kept \
          ({} MB written, {} MB held in memory), {asked} first views from a smaller level asked, {found} found ({read} read \
-         from the folder), {} host copies made whole from it",
+         from the folder), {} host copies made whole from it; writer {} MiB reserved, {} refused by byte budget",
         written >> 20,
         store.kept_bytes.load(Relaxed) >> 20,
-        PREFILLED.load(Relaxed)
+        PREFILLED.load(Relaxed),
+        WRITER_BYTES.load(Relaxed) >> 20,
+        WRITER_REFUSED.load(Relaxed)
     ))
 }
 
