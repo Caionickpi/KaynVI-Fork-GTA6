@@ -310,6 +310,8 @@ struct Live {
     framegen: Option<(Box<Context>, [u32; 2], [u32; 2], DXGI_FORMAT, u32, DXGI_FORMAT)>,
     frame_id: u64,
     refused: Option<([u32; 2], [u32; 2])>,
+    configured_on: bool,
+    configured_hudless: DXGI_FORMAT,
 }
 
 // SAFETY: FidelityFX contexts are accessed strictly under `LIVE`.
@@ -317,7 +319,11 @@ unsafe impl Send for Live {}
 
 static FFX: OnceLock<Ffx> = OnceLock::new();
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
-static LATEST: Mutex<Option<Inputs>> = Mutex::new(None);
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static PENDING: Mutex<std::collections::VecDeque<(u64, Inputs)>> =
+    Mutex::new(std::collections::VecDeque::new());
+static SUBMITTED: Mutex<std::collections::VecDeque<Inputs>> =
+    Mutex::new(std::collections::VecDeque::new());
 static SWAP_CHAIN: AtomicBool = AtomicBool::new(false);
 static ON: AtomicBool = AtomicBool::new(false);
 static PRESENTS_ON: AtomicU64 = AtomicU64::new(0);
@@ -417,22 +423,47 @@ pub fn active() -> bool {
     FFX.get().is_some()
 }
 
-/// Stores the latest depth, motion vectors, and camera parameters from the title's upscaler.
+/// Stores the depth, motion vectors, and camera parameters from the title's upscaler
+/// under a recording packet `id` that is promoted to `SUBMITTED` once its list submits.
 pub fn note_upscale(
     depth: (ID3D12Resource, u32),
     motion: (ID3D12Resource, u32),
     camera: FsrCamera,
     frame_ms: f32,
-) {
+) -> Option<u64> {
     if !active() {
-        return;
+        return None;
     }
-    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Inputs {
-        depth,
-        motion,
-        camera,
-        frame_ms,
-    });
+    let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.len() >= 8 {
+        pending.pop_front();
+    }
+    pending.push_back((
+        id,
+        Inputs {
+            depth,
+            motion,
+            camera,
+            frame_ms,
+        },
+    ));
+    Some(id)
+}
+
+/// Moves a recorded upscale packet `id` into the submitted FIFO in submission order.
+pub(crate) fn submitted(id: u64) {
+    let item = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.iter().position(|(k, _)| *k == id).and_then(|i| pending.remove(i))
+    };
+    if let Some((_, inputs)) = item {
+        let mut queue = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= 4 {
+            queue.pop_front();
+        }
+        queue.push_back(inputs);
+    }
 }
 
 /// Creates a FidelityFX Frame Interpolation swap chain for `hwnd` on `queue` when active.
@@ -490,6 +521,8 @@ pub(crate) fn swap_chain(
         framegen: None,
         frame_id: 0,
         refused: None,
+        configured_on: false,
+        configured_hudless: DXGI_FORMAT_UNKNOWN,
     });
     SWAP_CHAIN.store(true, Release);
     tracing::info!(
@@ -539,6 +572,8 @@ fn retire(ffx: &Ffx, live: &mut Live) -> bool {
         (ffx.destroy)(&mut *context, std::ptr::null());
     }
     live.refused = None;
+    live.configured_on = false;
+    live.configured_hudless = DXGI_FORMAT_UNKNOWN;
     ON.store(false, Relaxed);
     true
 }
@@ -579,7 +614,7 @@ pub(crate) fn before_present(
         once!(warn, "FSR 3.1 frame generation: submission queue line inactive; waiting for start");
     }
     let fresh = if line {
-        LATEST.lock().unwrap_or_else(|e| e.into_inner()).take()
+        SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
     } else {
         None
     };
@@ -626,6 +661,10 @@ pub(crate) fn before_present(
     let frame_id = live.frame_id;
     let debug = debug_flags();
     let mut prepared = false;
+    let mut off_reason: &str = "no upscale inputs this frame";
+    if !line {
+        off_reason = "submission queue inactive";
+    }
     if let Some(inputs) = fresh {
         copy.keep(&inputs.depth.0);
         copy.keep(&inputs.motion.0);
@@ -672,49 +711,72 @@ pub(crate) fn before_present(
             );
         } else {
             FAILED.fetch_add(1, Relaxed);
+            off_reason = "PrepareV2 failed";
             once!(warn, code, "FSR 3.1 frame generation: PrepareV2 failed");
         }
     }
     let on = prepared && line;
-    let mut configure = ConfigureFrameGeneration {
-        header: Header::new(CONFIGURE_FRAMEGENERATION),
-        swap_chain: swap_chain.as_raw(),
-        present_callback: std::ptr::null(),
-        present_callback_user: std::ptr::null_mut(),
-        frame_generation_callback: Some(generate),
-        frame_generation_callback_user: (&raw mut **context).cast(),
-        frame_generation_enabled: on,
-        allow_async_workloads: false,
-        hudless_color: match (&hudless, on) {
-            (Some((texture, state)), true) => Resource::texture(texture, *state),
-            _ => Resource::NONE,
-        },
-        flags: debug,
-        only_present_generated: false,
-        generation_rect: Rect {
-            left: 0,
-            top: 0,
-            width: size[0] as i32,
-            height: size[1] as i32,
-        },
-        frame_id,
-    };
-    // SAFETY: live framegen context and swap chain.
-    let code = unsafe { (ffx.configure)(&mut **context, (&raw mut configure).cast()) };
-    if code != OK {
-        once!(warn, code, "FSR 3.1 frame generation: Configure failed");
-    }
-    let on = on && code == OK;
-    if ON.swap(on, Relaxed) != on {
-        tracing::info!(on, frame_id, "FSR 3.1 frame generation switched");
-    }
-    if on {
-        PRESENTS_ON.fetch_add(1, Relaxed);
-        if hudless.is_some() {
-            HUDLESS_GIVEN.fetch_add(1, Relaxed);
-            once!(info, two_planes, "FSR 3.1 frame generation: hudless UI separation active");
+    let hudless_fmt = hudless.as_ref().map_or(DXGI_FORMAT_UNKNOWN, |(t, _)| {
+        // SAFETY: live resource.
+        unsafe { t.GetDesc() }.Format
+    });
+    let configure_needed = on
+        || live.configured_on
+        || prepared
+        || live.configured_hudless != hudless_fmt;
+    if configure_needed {
+        let mut configure = ConfigureFrameGeneration {
+            header: Header::new(CONFIGURE_FRAMEGENERATION),
+            swap_chain: swap_chain.as_raw(),
+            present_callback: std::ptr::null(),
+            present_callback_user: std::ptr::null_mut(),
+            frame_generation_callback: Some(generate),
+            frame_generation_callback_user: (&raw mut **context).cast(),
+            frame_generation_enabled: on,
+            allow_async_workloads: false,
+            hudless_color: match (&hudless, on) {
+                (Some((texture, state)), true) => Resource::texture(texture, *state),
+                _ => Resource::NONE,
+            },
+            flags: debug,
+            only_present_generated: false,
+            generation_rect: Rect {
+                left: 0,
+                top: 0,
+                width: size[0] as i32,
+                height: size[1] as i32,
+            },
+            frame_id,
+        };
+        // SAFETY: live framegen context and swap chain.
+        let code = unsafe { (ffx.configure)(&mut **context, (&raw mut configure).cast()) };
+        if code != OK {
+            once!(warn, code, "FSR 3.1 frame generation: Configure failed");
+        }
+        let on = on && code == OK;
+        if ON.swap(on, Relaxed) != on {
+            let reason = if on {
+                "prepared"
+            } else if code != OK {
+                "Configure failed"
+            } else {
+                off_reason
+            };
+            tracing::info!(on, frame_id, reason, "FSR 3.1 frame generation switched");
+        }
+        live.configured_on = on;
+        live.configured_hudless = if on { hudless_fmt } else { DXGI_FORMAT_UNKNOWN };
+        if on {
+            PRESENTS_ON.fetch_add(1, Relaxed);
+            if hudless.is_some() {
+                HUDLESS_GIVEN.fetch_add(1, Relaxed);
+                once!(info, two_planes, "FSR 3.1 frame generation: hudless UI separation active");
+            }
+        } else {
+            PRESENTS_OFF.fetch_add(1, Relaxed);
         }
     } else {
+        // FG was already off and no new inputs arrived; avoid redundant configure calls.
         PRESENTS_OFF.fetch_add(1, Relaxed);
     }
 }

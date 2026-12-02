@@ -5385,6 +5385,29 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// `VICTORY_STREAM_BOUND=1` (off by default): a root view a mesh program reads
+/// its vertex stream through ([`find_stream`]) is taken as reaching up to the
+/// next texture in use, not its 4 MiB cell. Pays only with a grid finer than
+/// the cell (`VICTORY_WINDOW_KB`).
+fn stream_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_BOUND").is_some_and(|v| v == "1"))
+}
+
+/// [`find`] for a root shader resource view at `address`, which gives no
+/// length: with [`stream_bound`], up to the next texture in use when one
+/// starts within the cell (64 KiB at least); else as an ask without a length.
+pub(crate) fn find_stream(address: u64) -> Option<Arc<Shadow>> {
+    if stream_bound()
+        && let Some(limit) = (address & !(WINDOW - 1)).checked_add(WINDOW)
+        && let Some(next) = crate::texture::next_texture_after(address as usize, limit as usize).map(|n| n as u64)
+    {
+        let len = (next - address).max(64 << 10).min(limit - address);
+        return find(address, len);
+    }
+    find(address, 1)
+}
+
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
 /// buffer objects it takes a window that is there already and holds the

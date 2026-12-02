@@ -2845,10 +2845,57 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
 
+static ARENA_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ARENA_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the 16 GiB GPU streaming arena is left unguarded and updated
+/// from writers' notices (`VICTORY_ARENA_UPLOAD=1` or `VICTORY_NO_GUARDS=1`).
+fn arena_upload_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        ["VICTORY_ARENA_UPLOAD", "VICTORY_NO_GUARDS"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
+    })
+}
+
+/// Called from `xmem` when the title reserves a large placeholder (`>= 4 GiB`).
+/// Only the first GPU-protected placeholder (`protect & 0xf800 != 0`) is the
+/// 16 GiB GPU streaming arena; descriptor heaps and the 185 MiB reservation
+/// stay guarded.
+pub fn arena_reserved(at: usize, len: usize, protect: u32) {
+    use std::sync::atomic::Ordering;
+    const SMALLEST: usize = 4 << 30;
+    if !arena_upload_on() || at == 0 || len < SMALLEST || (protect & 0xf800) == 0 {
+        return;
+    }
+    if ARENA_AT.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    ARENA_END.store(at.saturating_add(len), Ordering::Release);
+    ARENA_AT.store(at, Ordering::Release);
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        bytes = format_args!("{len:#x}"),
+        protect = format_args!("{protect:#x}"),
+        "arena upload-on-write: 16 GiB GPU arena left unguarded (VICTORY_ARENA_UPLOAD=1 / VICTORY_NO_GUARDS=1)"
+    );
+}
+
+#[inline]
+fn in_arena(start: usize, end: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    let at = ARENA_AT.load(Ordering::Acquire);
+    at != 0 && start >= at && end <= ARENA_END.load(Ordering::Relaxed)
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    if in_arena(start, end) {
+        return Some(Vec::new());
+    }
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the

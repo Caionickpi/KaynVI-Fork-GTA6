@@ -373,12 +373,16 @@ pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// host texture is made here if it is not yet, as [`make`] would.
 fn begun_before(view: &View) -> Option<u64> {
     // (Resolved first: the texture made here, a moment ago, is the case.)
+    let placed;
     let shader = match view {
-        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view)?,
-        View::Shader(..) => view.clone(),
+        View::Placed(false, resource, _) if resource[0] != 1 => {
+            placed = placed_texture(view)?;
+            &placed
+        }
+        View::Shader(..) => view,
         _ => return None,
     };
-    let View::Shader(resource, _) = shader else {
+    let &View::Shader(resource, _) = shader else {
         return None;
     };
     let texture = crate::resource::host_resource(resource as crate::object::This)?;
@@ -1326,6 +1330,24 @@ pub(crate) fn device_removed() -> Option<String> {
 /// view of a texture object, since the start (diagnostic counts).
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static HOST_TEXTURES_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TABLED_REREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `OBJECT_TEXTURE_SLOTS` written with host-written textures (render
+/// targets, depth buffers, UAVs) are still pushed into `TextureQueue`
+/// (`VICTORY_QUEUE_HOST_TEXTURES`, default on; `0` skips them).
+pub(crate) fn queue_host_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_HOST_TEXTURES").is_none_or(|v| v != "0"))
+}
+
+/// Whether a table slot rewritten later in the same frame after its first table
+/// read is immediately taken back out of `TextureQueue` on a subsequent table
+/// read (`VICTORY_TABLED_REREAD=1`).
+pub(crate) fn tabled_reread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_REREAD").is_some_and(|v| v == "1"))
+}
 
 /// Bytes per element of a buffer view, as the console's descriptor holds
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
@@ -2632,7 +2654,18 @@ impl HostHeap {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
+        } else if tabled_out() && tabled_reread() && self.queued.may(index) {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            if textures.take_out(index) {
+                TABLED_WRITES[1].fetch_add(1, Relaxed);
+                TABLED_REREADS.fetch_add(1, Relaxed);
+            }
         }
+    }
+
+    /// Whether title slot `index` may currently sit in [`HostHeap::textures`].
+    pub(crate) fn texture_slot_queued(&self, index: u32) -> bool {
+        self.queued.may(index)
     }
 
     /// Whether title slot `index` was a table's within the last
@@ -2729,7 +2762,12 @@ impl HostHeap {
             }
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
                 OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                true
+                if queue_host_textures() || crate::resource::title_fills(*r as crate::object::This) {
+                    true
+                } else {
+                    HOST_TEXTURES_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }
             }
             _ => false,
         };

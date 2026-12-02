@@ -764,7 +764,7 @@ fn record_dispatch(
         if victory_gpu::fsr_fg::active()
             && let (Some(depth), Some(motion)) = (depth_tex, motion_tex)
         {
-            victory_gpu::fsr_fg::note_upscale(
+            if let Some(id) = victory_gpu::fsr_fg::note_upscale(
                 depth,
                 motion,
                 victory_gpu::fsr_fg::FsrCamera {
@@ -779,7 +779,9 @@ fn record_dispatch(
                     flags: ctx.creation.description.flags,
                 },
                 f32::from_bits(dispatch.settings[2]).max(1.0),
-            );
+            ) {
+                list.note_upscale(id);
+            }
         }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,

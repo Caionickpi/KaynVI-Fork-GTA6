@@ -124,14 +124,66 @@ impl Target {
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
 }
 
+/// Whether to recycle small `D3D12_HEAP_TYPE_READBACK` buffers across
+/// frames (`VICTORY_RECYCLE_READBACK=0`: allocate fresh each list).
+fn recycle_readback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECYCLE_READBACK").is_none_or(|v| v != "0"))
+}
+
+const READBACK_CAP_EACH: u64 = 1 << 20;
+const READBACK_CAP_ALL: u64 = 32 << 20;
+
+static READBACK_POOL: Mutex<(u64, std::collections::BTreeMap<u64, Vec<ID3D12Resource>>)> =
+    Mutex::new((0, std::collections::BTreeMap::new()));
+
+fn take_readback(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
+    if !recycle_readback() || total > READBACK_CAP_EACH {
+        return Some((host.read_back_buffer(total)?, 0));
+    }
+    let ask = total.max(1).next_multiple_of(4096);
+    {
+        let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let (pooled, buckets) = &mut *pool;
+        if let Some(list) = buckets.get_mut(&ask)
+            && let Some(buffer) = list.pop()
+        {
+            *pooled = pooled.saturating_sub(ask);
+            if list.is_empty() {
+                buckets.remove(&ask);
+            }
+            return Some((buffer, ask));
+        }
+    }
+    Some((host.read_back_buffer(ask)?, ask))
+}
+
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: ID3D12Resource,
+    buffer: Option<ID3D12Resource>,
+    capacity: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        let Some(buffer) = self.buffer.take() else {
+            return;
+        };
+        if self.capacity == 0 || self.capacity > READBACK_CAP_EACH || !recycle_readback() {
+            return;
+        }
+        let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let (pooled, buckets) = &mut *pool;
+        if *pooled + self.capacity <= READBACK_CAP_ALL {
+            *pooled += self.capacity;
+            buckets.entry(self.capacity).or_default().push(buffer);
+        }
+    }
 }
 
 impl Back {
@@ -177,7 +229,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let (buffer, capacity) = take_readback(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,7 +246,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer: Some(buffer), capacity, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -210,6 +262,9 @@ pub(crate) fn land(back: &Back) {
         }
         return;
     }
+    let Some(buffer) = back.buffer.as_ref() else {
+        return;
+    };
     let (at, end) = back.range();
     let size = end - at;
     let mut tiled = vec![0u8; size];
@@ -220,7 +275,7 @@ pub(crate) fn land(back: &Back) {
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
-        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+        if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
             return;
         }
     }
@@ -235,12 +290,12 @@ pub(crate) fn land(back: &Back) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
+            unsafe { buffer.Unmap(0, None) };
             return;
         }
     }
     // SAFETY: mapped above.
-    unsafe { back.buffer.Unmap(0, None) };
+    unsafe { buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {

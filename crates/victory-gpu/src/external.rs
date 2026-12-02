@@ -43,6 +43,12 @@ impl Recording<'_> {
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list
     }
+
+    /// Associates an upscale input packet `id` with this command list so it enters
+    /// the frame-generation queue in exact submission order.
+    pub fn note_upscale(&self, id: u64) {
+        self.0.note_upscale(id);
+    }
 }
 
 /// The producer recorded its output on the host's command list.

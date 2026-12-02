@@ -1330,7 +1330,7 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
             // 1024px (stopping 150k+ texture evictions and MakeResident stalls)
             // while never crushing textures down to blurry 128px mud.
             match pct {
-                0..84 => 512,
+                0..72 => 512,
                 _ => 256,
             }
         } else {
@@ -2222,17 +2222,37 @@ pub(crate) fn let_go_idle() {
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let began = std::time::Instant::now();
     let all = textures();
-    // With a limit, the longest idle first.
+    // With a limit, the longest idle first. The whole table at once was 14 ms
+    // a look and 64 ms at worst, on the thread that begins a submission (75
+    // looks in 4 minutes of a run); so a part of it is looked at each time
+    // and what it finds is kept for the next looks. A texture let go leaves
+    // the table, and one used since fails the checks below, so a kept entry
+    // costs nothing but the check.
+    const AGED: usize = 32 << 10;
+    static FROM_AGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static KEPT_AGED: std::sync::Mutex<Vec<(u64, usize)>> = std::sync::Mutex::new(Vec::new());
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
-        for &at in all.iter() {
+        let from = FROM_AGED.load(Relaxed);
+        let mut next = 0;
+        let mut found = Vec::new();
+        for &at in all.range(from..).take(AGED) {
+            next = at.saturating_add(1);
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+                found.push((used & 0xffff_ffff, at));
             }
         }
+        FROM_AGED.store(next, Relaxed);
+        let mut kept = KEPT_AGED.lock().unwrap_or_else(|e| e.into_inner());
+        kept.extend(found);
+        if kept.len() > 4 * AGED {
+            kept.sort_unstable();
+            kept.truncate(2 * AGED);
+        }
+        by_age = std::mem::take(&mut *kept);
     }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000

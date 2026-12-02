@@ -263,6 +263,19 @@ pub fn run(
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    // Where the frame's time goes (`VICTORY_PROFILE`): a stack profile of the
+    // busiest threads, from a release build too. Nothing is sampled unless
+    // the variable is set.
+    #[cfg(windows)]
+    {
+        // A release build has no frame phases (they are the diagnostics'
+        // own); the samples still say which stack each thread was in.
+        #[cfg(feature = "diagnostics")]
+        let phase: fn() -> u32 = victory_hle::frame_phase;
+        #[cfg(not(feature = "diagnostics"))]
+        let phase: fn() -> u32 = || 0;
+        victory_loader::profile_on_schedule(phase);
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -291,7 +304,6 @@ pub fn run(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
     victory_loader::dump_stacks_on_schedule();
-    victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     timers(image.base(), image.info().size_of_image as usize);

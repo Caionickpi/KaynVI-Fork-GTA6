@@ -2721,6 +2721,9 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// FidelityFX upscale packets recorded on this command list, promoted to
+    /// the frame-generation FIFO in exact submission order.
+    upscale_ids: Vec<u64>,
 }
 
 impl Deferred {
@@ -6180,6 +6183,11 @@ impl Host {
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if coming_at_submit() {
+            for list in runs {
+                list.take_coming();
+            }
+        }
         let asked_first = (late && crate::watch::first() && !upcheck::on())
             .then(|| crate::watch::ask_first(Self::collect_refresh_spans(runs, None)));
         let mut waited_for_flights = false;
@@ -6341,6 +6349,11 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        for list in runs {
+            for id in std::mem::take(&mut list.deferred().upscale_ids) {
+                crate::fsr_fg::submitted(id);
+            }
+        }
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -6938,6 +6951,14 @@ impl Host {
     }
 }
 
+/// Whether waiting for background heap-pass refreshes (`HostList::take_coming`)
+/// happens at submission instead of blocking the title's thread at list close
+/// (`VICTORY_COMING_AT_SUBMIT=1`).
+fn coming_at_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMING_AT_SUBMIT").is_some_and(|v| v == "1"))
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -7025,7 +7046,9 @@ impl HostList {
         }
         self.batches_common();
         self.card_budget_out();
-        self.take_coming();
+        if !coming_at_submit() {
+            self.take_coming();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7669,6 +7692,11 @@ impl HostList {
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len, None));
+    }
+
+    /// Associates a recorded FidelityFX upscale packet `id` with this command list.
+    pub(crate) fn note_upscale(&self, id: u64) {
+        self.deferred().upscale_ids.push(id);
     }
 
     /// The host address of `len` bytes of scratch memory that hold the title
@@ -10054,7 +10082,6 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             let slow = crate::watch::slow_asks();
             // Over the same frames as the counts above.
-            #[cfg(feature = "diagnostics")]
             let drops = crate::pipeline::take_drops();
             if !five {
                 return;
@@ -10076,7 +10103,7 @@ impl Meter {
                          as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                          {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
                          {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
-                         {} made slots found unmapped and made null",
+                         {} made slots found unmapped and made null; {} table rereads, {} host textures left out",
                         crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
@@ -10084,7 +10111,9 @@ impl Meter {
                         crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
-                        crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                        crate::descriptor::host::STALE[4].load(Ordering::Relaxed),
+                        crate::descriptor::host::TABLED_REREADS.load(Ordering::Relaxed),
+                        crate::descriptor::host::HOST_TEXTURES_LEFT_OUT.load(Ordering::Relaxed)
                     );
                 }
                 tracing::info!(
@@ -10163,6 +10192,17 @@ impl Meter {
                         per_frame(6) / 1e3
                     );
                 }
+                if let Some((blocks, bytes, buffers, used)) = crate::card_pool::census() {
+                    let (large, large_bytes) = crate::card_pool::large();
+                    tracing::info!(
+                        "small device-local buffers (VICTORY_CARD_POOL): {buffers} placed in \
+                         {blocks} heaps ({} MB, {} MB of slots in use); {large} too big to place \
+                         ({} MB), committed",
+                        bytes >> 20,
+                        used >> 20,
+                        large_bytes >> 20
+                    );
+                }
                 let [local, shared] = host().map_or([None, None], Host::query_video_memory_groups);
                 let mib = |value: u64| value >> 20;
                 let ram = crate::switch::on("VICTORY_PROCESS_MEMORY_SAMPLE").then(ram_sample).flatten();
@@ -10218,12 +10258,12 @@ impl Meter {
                     );
                     traffic::line(copy_stats_frames);
                     crate::copystat::log(copy_stats_frames);
-                    for (why, n) in drops.iter().take(40) {
-                        tracing::info!(
-                            "dropped {:.1}/frame without a host pipeline: {why}",
-                            *n as f64 / frames
-                        );
-                    }
+                }
+                for (why, n) in drops.iter().take(40) {
+                    tracing::info!(
+                        "drop reason {:.1}/frame: {why}",
+                        *n as f64 / frames
+                    );
                 }
         });
         if self.caption.is_none() {
@@ -11010,6 +11050,13 @@ impl Host {
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        // Small buffers (256 KiB and under) are placed together in heaps of
+        // their own: the driver charges 256 KiB of the card for every
+        // committed resource however small (`card_pool`), which on an 8 GB
+        // card is most of what small copies cost it.
+        if let Some(buffer) = crate::card_pool::buffer(&self.device, size) {
+            return Some(buffer);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
