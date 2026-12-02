@@ -56,6 +56,12 @@ O fork já roda GTA VI de forma contínua inclusive no centro de **Vice City** (
   - **Fast paths (`texture.rs`, `descriptor/host.rs`):** `texture::forget` só varre `HOST_WRITTEN_AT` quando o recurso realmente estava escrito pelo host; `begun_before` evita clonar `View::Shader`.
   - **Corte de contenção no runtime (`run.sh` do `VIctory-xmem`):** `VICTORY_CARD_AWAKE=0` (remove thread dummy contendendo lock de fila D3D12) e `VICTORY_TITLE_PRIORITIES=0` (evita threads do jogo estrangularem `victory-submit`/`relay`/OBS em CPU 6c).
 
+### Estabilidade urbana (Pass 38)
+
+Os ajustes de streaming, reaproveitamento de heaps e instrumentação de stutter do Pass 38 estão disponíveis no código. Com `VICTORY_STUTTER_PACING=1`, a recuperação de uma fila grande pode usar mais bytes, dentro do orçamento de memória, mas o passe normal mantém o limite de tempo configurado em `VICTORY_TEXTURE_STAGE_MS`. Uploads antecipados e bakes mantêm seus próprios limites.
+
+Para comparar sessões na mesma rota, habilite `VICTORY_STUTTER_LOG=1` e mantenha `victory_gpu::host=info` no `RUST_LOG`. O evento `slow texture streaming pass` inclui o orçamento do passe e o slot mais demorado. O orçamento é verificado entre slots, então uma operação individual ainda pode excedê-lo.
+
 ## Métricas (logs reais)
 
 > Comparações **direcionais** entre cenas e presets diferentes. Os logs do Pass 27 e Pass 28 foram gravados com **live em andamento (OBS)** no mesmo Ryzen 5 5600.

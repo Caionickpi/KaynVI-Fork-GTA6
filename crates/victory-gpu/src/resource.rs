@@ -2222,6 +2222,15 @@ pub(crate) fn let_go_idle() {
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let began = std::time::Instant::now();
     let all = textures();
+    // A single conservative cutoff for screening thousands of entries. The
+    // final check under made's lock still uses the current clock and usage.
+    static SNAPSHOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cutoff = SNAPSHOT.get_or_init(|| std::env::var_os("VICTORY_SWEEP_CLOCK").is_some_and(|v| v == "1"))
+        .then(crate::host::moment);
+    let old_enough = |used| match cutoff {
+        Some(now) => crate::host::long_ago_at(now, used, idle_ms, IDLE_FRAMES),
+        None => crate::host::long_ago(used, idle_ms, IDLE_FRAMES),
+    };
     // With a limit, the longest idle first. The whole table at once was 14 ms
     // a look and 64 ms at worst, on the thread that begins a submission (75
     // looks in 4 minutes of a run); so a part of it is looked at each time
@@ -2241,7 +2250,7 @@ pub(crate) fn let_go_idle() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if used != 0 && fills(&r.desc) && old_enough(used) {
                 found.push((used & 0xffff_ffff, at));
             }
         }
@@ -2283,7 +2292,7 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || !old_enough(used) || crate::texture::host_wrote(at) {
             continue;
         }
         let gone = {
@@ -2298,13 +2307,14 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.used.store(0, Relaxed);
+                r.host.gone.store(true, Relaxed);
                 made.take()
             } else {
                 None
             }
         };
         if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;

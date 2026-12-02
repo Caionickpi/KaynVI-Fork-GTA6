@@ -126,6 +126,7 @@ impl Made {
 
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
+    texture_streaming: Mutex<()>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -662,14 +663,9 @@ impl Spans {
     /// end where the next one starts: the last span that starts before
     /// `start`, if it reaches past it at full size, and every span that
     /// starts inside.
-    fn overlapping(&self, start: u64, end: u64) -> Vec<u64> {
-        let before = self
-            .by_start
-            .range(..start)
-            .next_back()
-            .filter(|(_, span)| span.0 > start)
-            .map(|(at, _)| *at);
-        before.into_iter().chain(self.by_start.range(start..end).map(|(at, _)| *at)).collect()
+    fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = (&u64, &(u64, std::collections::BTreeSet<u32>))> {
+        let before = self.by_start.range(..start).next_back().filter(|(_, span)| span.0 > start);
+        before.into_iter().chain(self.by_start.range(start..end))
     }
 
     /// Slot `index` holds a view of a texture in `[start, end)`. `newer`:
@@ -694,7 +690,7 @@ impl Spans {
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
                 .map(|(at, _)| *at)
                 .collect(),
-            Rule::Overlap | Rule::Never => self.overlapping(start, end),
+            Rule::Overlap | Rule::Never => self.overlapping(start, end).map(|(&at, _)| at).collect(),
         };
         let mut stale = Vec::new();
         for at in clashing {
@@ -754,8 +750,8 @@ impl Spans {
     }
 
     /// The slots that hold a view of the texture at `start`.
-    fn slots_at(&self, start: u64) -> Vec<u32> {
-        self.by_start.get(&start).map(|span| span.1.iter().copied().collect()).unwrap_or_default()
+    fn slots_at(&self, start: u64) -> impl Iterator<Item = u32> + '_ {
+        self.by_start.get(&start).into_iter().flat_map(|span| span.1.iter().copied())
     }
 
     /// Slot `index` holds no placed texture view any more.
@@ -773,17 +769,19 @@ impl Spans {
     }
 
     /// The slots whose texture's memory overlaps `[start, end)`.
+    #[cfg(test)]
     fn slots_in(&self, start: u64, end: u64) -> Vec<u32> {
+        self.overlapping_slots(start, end).collect()
+    }
+
+    fn overlapping_slots(&self, start: u64, end: u64) -> impl Iterator<Item = u32> + '_ {
         self.overlapping(start, end)
-            .iter()
-            .filter_map(|at| self.by_start.get(at))
-            .flat_map(|span| span.1.iter().copied())
-            .filter(|&slot| self.reaches(slot, start))
-            .collect()
+            .flat_map(|(_, span)| span.1.iter().copied())
+            .filter(move |&slot| self.reaches(slot, start))
     }
 
     /// The slots of the textures that hold bytes of `[start, end)`, for a
-    /// write there: as [`Spans::slots_in`], but when a texture starts at
+    /// write there: as [`Spans::overlapping_slots`], but when a texture starts at
     /// `start` itself the one before it is left out (it ends where that
     /// one starts, and a request that fills a texture begins at its first
     /// byte: `slots_in` would name its neighbour with every such write).
@@ -1150,15 +1148,42 @@ impl TextureQueue {
         (due, census)
     }
 
+    /// Sort only the newest and oldest writes that can be served this pass.
+    fn order_edges(entries: &mut Vec<(u64, u32, u64)>, newest: usize, oldest: usize) {
+        let by_write = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        let keep = newest + oldest;
+        if keep == entries.len() {
+            entries.sort_unstable_by(by_write);
+            return;
+        }
+        if newest != 0 {
+            entries.select_nth_unstable_by(newest, by_write);
+        }
+        if oldest != 0 {
+            let tail = entries.len() - oldest;
+            entries[newest..].select_nth_unstable_by(tail - newest, by_write);
+            entries.copy_within(tail.., newest);
+        }
+        entries.truncate(keep);
+        entries[..newest].sort_unstable_by(by_write);
+        entries[newest..].sort_unstable_by(by_write);
+    }
+
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
     /// ten thousand slots are sorted).
     fn in_order([mut again, mut fresh, mut recheck]: Due, max: usize) -> Vec<(u32, u64)> {
-        // By the number of the write, counted over the run.
-        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
-        again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
-        recheck.sort_unstable_by(newest_first);
-        let capacity = max.min(again.len() + fresh.len() + recheck.len());
+        const UPLOADS_PER_RECHECK: usize = 7;
+        const STRIDE: usize = UPLOADS_PER_RECHECK + 1;
+        let uploads = again.len() + fresh.len();
+        let capacity = max.min(uploads + recheck.len());
+        let scheduled_rechecks = capacity / STRIDE + usize::from(capacity % STRIDE >= 2);
+        let rechecks_needed = recheck.len().min(scheduled_rechecks.max(capacity.saturating_sub(uploads)));
+        let uploads_needed = capacity - rechecks_needed;
+        let again_needed = again.len().min(uploads_needed);
+        let fresh_needed = uploads_needed - again_needed;
+        Self::order_edges(&mut again, again_needed, 0);
+        Self::order_edges(&mut fresh, fresh_needed.div_ceil(2), fresh_needed / 2);
+        Self::order_edges(&mut recheck, rechecks_needed, 0);
         let mut order = Vec::with_capacity(capacity);
         let mut fresh = fresh.into_iter();
         let mut newest = true;
@@ -1168,11 +1193,10 @@ impl TextureQueue {
             entry
         }));
         let mut rechecks = recheck.into_iter();
-        const UPLOADS_PER_RECHECK: usize = 7;
         for slot in 0..capacity {
             // Give first uploads the first slot and most of a busy pass.
             // Keep a recheck near the front because the pass may stop early.
-            let entry = if slot % (UPLOADS_PER_RECHECK + 1) == 1 {
+            let entry = if slot % STRIDE == 1 {
                 rechecks.next().or_else(|| uploads.next())
             } else {
                 uploads.next().or_else(|| rechecks.next())
@@ -1795,6 +1819,7 @@ impl HostHeap {
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
+            texture_streaming: Mutex::new(()),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
             cpu,
@@ -1996,6 +2021,16 @@ impl HostHeap {
         self.strides.as_ref().map(|s| &s.0)
     }
 
+    /// Ordinary streaming can defer to the pass already taking items from
+    /// this heap's queue, without blocking the thread recording another list.
+    pub(crate) fn try_texture_streaming(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.texture_streaming.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     /// Up to `max` title slots whose texture view is due at `frame`, each
     /// with its write number, in the order to serve them
     /// ([`TextureQueue::due`]), and the queue's counts
@@ -2113,7 +2148,7 @@ impl HostHeap {
         join(&mut ranges);
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+            ranges.iter().flat_map(|&(start, end)| placed.overlapping_slots(start, end)).collect()
         };
         slots.sort_unstable();
         slots.dedup();
@@ -5183,6 +5218,15 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ordinary_texture_streaming_yields_to_an_active_pass() {
+        let Some(heap) = HostHeap::new(false, 16) else { return };
+        let active = heap.try_texture_streaming().unwrap();
+        assert!(heap.try_texture_streaming().is_none());
+        drop(active);
+        assert!(heap.try_texture_streaming().is_some());
+    }
+
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.
@@ -5313,7 +5357,7 @@ mod tests {
         assert_eq!(spans.next_start(0x1_6000, 0x1_6000 + 0x5_6000), None);
         assert_eq!(spans.first_viewed(0x1_0000), Some(1));
         assert_eq!(spans.first_viewed(0x1_6000), None);
-        assert_eq!(spans.slots_at(0x1_0000), vec![1, 2]);
+        assert_eq!(spans.slots_at(0x1_0000).collect::<Vec<_>>(), vec![1, 2]);
         // The view from level 1 goes: the texture is viewed from level 3.
         spans.forget(2);
         assert_eq!(spans.first_viewed(0x1_0000), Some(3));
@@ -5725,6 +5769,45 @@ mod tests {
                 assert_eq!(census, q.census(frame));
                 let expected = if collect { q.all_due(frame) } else { Due::default() };
                 assert_eq!(due, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_order_matches_full_sort_for_mixed_backlogs() {
+        fn full_sort(mut groups: Due, max: usize) -> Vec<(u32, u64)> {
+            for entries in &mut groups {
+                entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.2));
+            }
+            let [retry, fresh, recheck] = groups;
+            let mut fresh = std::collections::VecDeque::from(fresh);
+            let mut retry = retry.into_iter();
+            let mut recheck = recheck.into_iter();
+            let mut newest = true;
+            let mut upload = || retry.next().or_else(|| {
+                let result = if newest { fresh.pop_front() } else { fresh.pop_back() };
+                newest = !newest;
+                result
+            });
+            (0..max).map_while(|slot| {
+                let next = if slot % 8 == 1 {
+                    recheck.next().or_else(&mut upload)
+                } else {
+                    upload().or_else(|| recheck.next())
+                };
+                next.map(|(_, index, write)| (index, write))
+            }).collect()
+        }
+        for retry in [0, 1, 9, 127] {
+            for fresh in [0, 1, 11, 103] {
+                for rechecks in [0, 1, 4, 81] {
+                    let groups: Due = [retry, fresh, rechecks].map(|len| {
+                        (0..len).map(|i| (0, i as u32, (i * 19 % len) as u64)).collect()
+                    });
+                    for max in [0, 1, 2, 8, 9, 10, 41, 128, 4096] {
+                        assert_eq!(TextureQueue::in_order(groups.clone(), max), full_sort(groups.clone(), max));
+                    }
+                }
             }
         }
     }

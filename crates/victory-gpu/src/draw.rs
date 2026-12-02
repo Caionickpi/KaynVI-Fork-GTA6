@@ -226,6 +226,7 @@ const BAKE_PIXEL_SHADERS: [&str; 4] =
 
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
+pub(crate) static TEXTURE_STREAMING_BUSY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Whether a buffer range a shader names through an unordered access view
@@ -451,6 +452,35 @@ impl Drop for State {
     }
 }
 
+/// Count queue preparation against the upload pass, while reserving a
+/// small part of the original allowance so a busy queue can still drain.
+fn streaming_upload_budget(span: std::time::Duration, preparation: std::time::Duration) -> std::time::Duration {
+    span.saturating_sub(preparation).max(span.min(std::time::Duration::from_millis(2)))
+}
+
+fn streaming_catchup_span(span: std::time::Duration, multiplier: u32, paced: bool) -> std::time::Duration {
+    if paced { span } else { span.saturating_mul(multiplier) }
+}
+
+#[cfg(test)]
+#[test]
+fn streaming_budget_charges_preparation_and_preserves_small_passes() {
+    let ms = std::time::Duration::from_millis;
+    assert_eq!(streaming_upload_budget(ms(6), ms(2)), ms(4));
+    assert_eq!(streaming_upload_budget(ms(6), ms(20)), ms(2));
+    assert_eq!(streaming_upload_budget(ms(1), ms(20)), ms(1));
+    assert_eq!(streaming_upload_budget(ms(0), ms(20)), ms(0));
+}
+
+#[cfg(test)]
+#[test]
+fn paced_catchup_keeps_the_normal_streaming_time_budget() {
+    let ms = std::time::Duration::from_millis;
+    assert_eq!(streaming_catchup_span(ms(6), 3, true), ms(6));
+    assert_eq!(streaming_catchup_span(ms(6), 3, false), ms(18));
+    assert_eq!(streaming_catchup_span(ms(6), 1, true), ms(6));
+}
+
 impl State {
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
@@ -644,6 +674,7 @@ pub(crate) struct BufferSweep {
     spans_dirty: bool,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    unwatched_scratch: std::collections::HashMap<u64, (u64, u64, u64)>,
     last_spans: usize,
 }
 
@@ -656,6 +687,7 @@ impl Default for BufferSweep {
             views: 0,
             spans_dirty: false,
             unwatched: Default::default(),
+            unwatched_scratch: Default::default(),
             last_spans: 0,
         }
     }
@@ -702,6 +734,11 @@ impl<T> HeapRanges<T> {
         }
     }
 
+    fn get(&self, slot: u32) -> Option<&(T, u64, u64)> {
+        let index = *self.index.get(slot as usize)?;
+        self.dense.get(index as usize).map(|(_, range)| range)
+    }
+
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) -> bool {
@@ -713,6 +750,19 @@ impl<T> HeapRanges<T> {
                 removed = true;
             }
             slot += step;
+        }
+        removed
+    }
+
+    // Listed slots are revisited below. Keep their old range until then so
+    // an unchanged view does not invalidate the aggregate for the whole heap.
+    fn forget_absent(&mut self, part: u32, parts: u32, listed: &[u32]) -> bool {
+        let mut listed = listed.iter().copied().peekable();
+        let mut removed = false;
+        for slot in (part as usize..self.index.len()).step_by(parts as usize) {
+            if listed.next_if_eq(&(slot as u32)).is_none() {
+                removed |= self.remove(slot).is_some();
+            }
         }
         removed
     }
@@ -751,6 +801,29 @@ mod heap_range_tests {
         let mut unchanged = vec![2, 6];
         append_changed_slots(&mut unchanged, vec![]);
         assert_eq!(unchanged, vec![2, 6]);
+    }
+
+    #[test]
+    fn reconcile_partition_matches_clear_and_replay() {
+        for mask in 0..16 {
+            let mut original = HeapRanges::default();
+            let mut revised = HeapRanges::default();
+            for slot in 0..32 {
+                original.set(slot, Some((slot, 0, 1)));
+                revised.set(slot, Some((slot, 0, 1)));
+            }
+            let listed: Vec<_> = (1..40).step_by(8).filter(|slot| mask & (1 << ((slot / 8) % 4)) != 0).collect();
+            original.forget_part(1, 8);
+            revised.forget_absent(1, 8, &listed);
+            for slot in listed {
+                let view = (slot != 9).then_some((slot, 4, 8));
+                original.set(slot, view);
+                revised.set(slot, view);
+            }
+            for slot in 0..40 {
+                assert_eq!(original.get(slot), revised.get(slot));
+            }
+        }
     }
 
     /// Round by round every slot is looked at again once, whatever was
@@ -970,7 +1043,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, spans, views, spans_dirty, unwatched, last_spans } = &mut *kept;
+    let BufferSweep { passes, ranges, spans, views, spans_dirty, unwatched, unwatched_scratch, last_spans } = &mut *kept;
     let changed = host.buffer_changes();
     let round = heap_round();
     let all = *passes == 0 || (*passes % round == 0 && !heap_spread());
@@ -985,14 +1058,21 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // The written ones, and this pass's part of the others.
         let parts = round.min(64) as u32;
         let part = ((*passes / stride) % u64::from(parts)) as u32;
-        if ranges.forget_part(part, parts) {
-            *spans_dirty = true;
-        }
         let mut slots = match parts {
             16 => host.buffer_slots_of::<16>(part),
             64 => host.buffer_slots_of::<64>(part),
             _ => host.buffer_slots_of::<32>(part),
         };
+        static INCREMENTAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let incremental = *INCREMENTAL.get_or_init(|| {
+            std::env::var_os("VICTORY_INCREMENTAL_PART").is_some_and(|v| v == "1")
+        });
+        let removed = if incremental && matches!(parts, 16 | 32 | 64) {
+            ranges.forget_absent(part, parts, &slots)
+        } else {
+            ranges.forget_part(part, parts)
+        };
+        *spans_dirty |= removed;
         append_changed_slots(&mut slots, changed);
         slots
     } else {
@@ -1060,14 +1140,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             ranges.set(index, range);
             continue;
         }
-        let next = range.as_ref().map(|(s, f, t)| (s.clone(), *f, *t));
-        match (ranges.set(index, range), next) {
+        let previous = ranges.set(index, range);
+        match (previous, ranges.get(index)) {
             (Some((old_s, old_from, old_to)), Some((new_s, new_from, new_to)))
-                if std::sync::Arc::ptr_eq(&old_s, &new_s) && new_from <= old_from && new_to >= old_to =>
+                if std::sync::Arc::ptr_eq(&old_s, new_s) && *new_from <= old_from && *new_to >= old_to =>
             {
-                if let Some(span) = spans.get_mut(&(std::sync::Arc::as_ptr(&new_s) as usize)) {
-                    span.1 = span.1.min(new_from);
-                    span.2 = span.2.max(new_to);
+                if let Some(span) = spans.get_mut(&(std::sync::Arc::as_ptr(new_s) as usize)) {
+                    span.1 = span.1.min(*new_from);
+                    span.2 = span.2.max(*new_to);
                 } else {
                     *spans_dirty = true;
                 }
@@ -1078,10 +1158,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             (None, Some((new_s, new_from, new_to))) => {
                 *views += 1;
                 let span = spans
-                    .entry(std::sync::Arc::as_ptr(&new_s) as usize)
-                    .or_insert_with(|| (new_s, new_from, new_to));
-                span.1 = span.1.min(new_from);
-                span.2 = span.2.max(new_to);
+                    .entry(std::sync::Arc::as_ptr(new_s) as usize)
+                    .or_insert_with(|| (new_s.clone(), *new_from, *new_to));
+                span.1 = span.1.min(*new_from);
+                span.2 = span.2.max(*new_to);
             }
             (None, None) => {}
         }
@@ -1123,7 +1203,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     });
     let mut found = Vec::with_capacity(spans.len());
     if every > 1 {
-        let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
+        unwatched_scratch.clear();
+        unwatched_scratch.reserve(unwatched.len());
         for (shadow, from, to) in spans.values() {
             let (from, to) = (*from, *to);
             if shadow.unwatched() {
@@ -1131,15 +1212,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
                 if let Some(&(last, low, high)) = unwatched.get(&id)
                     && frame >= last && frame - last < every && low <= from && to <= high
                 {
-                    next_unwatched.insert(id, (last, low, high));
+                    unwatched_scratch.insert(id, (last, low, high));
                     continue;
                 }
-                next_unwatched.insert(id, (frame, from, to));
+                unwatched_scratch.insert(id, (frame, from, to));
             }
             let end = to.min(from + shadow.left(from));
             found.push((shadow.clone(), from, end));
         }
-        *unwatched = next_unwatched;
+        std::mem::swap(unwatched, unwatched_scratch);
     } else {
         if !unwatched.is_empty() {
             unwatched.clear();
@@ -2429,6 +2510,19 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
         }
+        let pace_streaming = crate::host::stream_pacing();
+        let override_budget = PASS_BUDGET.get();
+        let required = override_budget.is_some_and(|(_, _, bake)| bake);
+        let _streaming = if pace_streaming && !required {
+            let Some(guard) = host.try_texture_streaming() else {
+                TEXTURE_STREAMING_BUSY[usize::from(override_budget.is_some())].fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        let pass_began = pace_streaming.then(std::time::Instant::now);
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -2543,13 +2637,17 @@ impl State {
             std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
         }));
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets more bytes and time until it drains;
-        // `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        // surfaces at 192 MB a frame) gets more bytes until it drains.
+        // Paced passes keep the ordinary time budget so catch-up does not
+        // triple the time allowed on the recording thread.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP
             .get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
-        let catchup_mul = if !catchup || !room || pressured {
+        // Keep the base streaming budget under local pressure. Early passes
+        // and bakes use their separate budgets below.
+        let hold_burst = crate::host::hold_texture_burst();
+        let catchup_mul = if !catchup || !room || pressured || hold_burst || crate::pool::under_local_pressure() {
             1u64
         } else if on_time >= 1024 {
             3
@@ -2561,7 +2659,7 @@ impl State {
         let (per_frame, span) = if catchup_mul > 1 {
             (
                 per_frame.saturating_mul(catchup_mul),
-                span.saturating_mul(catchup_mul as u32),
+                streaming_catchup_span(span, catchup_mul as u32, pace_streaming),
             )
         } else {
             (per_frame, span)
@@ -2569,7 +2667,7 @@ impl State {
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
-        let (span, bytes_at_most) = match PASS_BUDGET.get() {
+        let (span, bytes_at_most) = match override_budget {
             Some((ms, bytes, _)) => {
                 (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
             }
@@ -2578,25 +2676,33 @@ impl State {
         // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox: the frame's ceiling while
         // the system is short of memory, after the catch-up and early budgets;
         // not for a bake, which samples its textures at once.)
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let bytes_at_most = if required || asked.is_some() {
+        let bytes_at_most = if required {
             bytes_at_most
         } else {
-            crate::residency::prefetch_limit(
-                bytes_at_most,
-                pressured,
-                crate::residency::critical_commit(),
-                crate::residency::limited_host_ram(),
-                crate::texture::live_staging_bytes(),
-            )
+            let critical = crate::residency::critical_commit();
+            crate::residency::streaming_limit(bytes_at_most, asked.is_some(), pressured, critical)
         };
         let began = std::time::Instant::now();
+        let preparation = pass_began.map(|start| began - start);
+        let span = match preparation {
+            Some(preparation) if override_budget.is_none() => streaming_upload_budget(span, preparation),
+            _ => span,
+        };
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
+        let mut previous_slot = None;
+        let mut longest_slot = (std::time::Duration::ZERO, 0);
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            let elapsed = began.elapsed();
+            if let Some((slot, started)) = previous_slot.take() {
+                longest_slot = longest_slot.max((elapsed - started, slot));
+            }
+            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || elapsed > span {
                 served = false;
                 break;
+            }
+            if pace_streaming {
+                previous_slot = Some((index, elapsed));
             }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -2938,6 +3044,28 @@ impl State {
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
+            }
+        }
+        if let Some(preparation) = preparation {
+            let upload = began.elapsed();
+            if let Some((slot, started)) = previous_slot {
+                longest_slot = longest_slot.max((upload - started, slot));
+            }
+            if preparation + upload >= std::time::Duration::from_millis(40) {
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    frame,
+                    preparation_ms = preparation.as_millis() as u64,
+                    upload_ms = upload.as_millis() as u64,
+                    due = on_time,
+                    catchup_mul,
+                    hold_burst,
+                    bake = required,
+                    upload_budget_ms = span.as_millis() as u64,
+                    longest_slot = longest_slot.1,
+                    longest_slot_ms = longest_slot.0.as_millis() as u64,
+                    "slow texture streaming pass"
+                );
             }
         }
         if baking && served {

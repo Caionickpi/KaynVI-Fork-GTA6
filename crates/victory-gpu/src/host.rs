@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -140,7 +140,10 @@ pub(crate) fn moment() -> u64 {
 /// for seconds, and at many frames per second not for many frames. (A title
 /// that never waits for frames has no frame count: nothing is then idle.)
 pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
-    let now = self::moment();
+    long_ago_at(self::moment(), moment, ms, frames)
+}
+
+pub(crate) fn long_ago_at(now: u64, moment: u64, ms: u64, frames: u64) -> bool {
     let tenths = (now & 0xffff_ffff).saturating_sub(moment & 0xffff_ffff);
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
@@ -266,6 +269,8 @@ struct Aside {
     fence: ID3D12Fence,
     event: windows::Win32::Foundation::HANDLE,
     value: u64,
+    covered: u64,
+    failed: Option<windows::core::HRESULT>,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
 // SAFETY: D3D12 objects are free-threaded, the event is waited on by one
@@ -283,6 +288,12 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
+    static BATCH: OnceLock<bool> = OnceLock::new();
+    static REQUESTS: AtomicU64 = AtomicU64::new(0);
+    static REUSED: AtomicU64 = AtomicU64::new(0);
+    let batch = *BATCH.get_or_init(|| crate::switch::on("VICTORY_MAP_BATCH"));
+    // Each caller registers only after the residency operation it needs.
+    let ticket = if batch { REQUESTS.fetch_add(1, Ordering::AcqRel) + 1 } else { 0 };
     let started = std::time::Instant::now();
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: plain object creation; the objects the list names are kept.
@@ -325,25 +336,58 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 event: CreateEventW(None, false, false, None)?,
                 value: 0,
+                covered: 0,
+                failed: None,
                 _keep: (allocator, [from, to]),
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        if let Some(code) = a.failed {
+            return Err(windows::core::Error::from_hresult(code));
+        }
+        if batch && ticket <= a.covered {
+            REUSED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // Requests arriving after this snapshot require a later fence.
+            let covering = if batch { REQUESTS.load(Ordering::Acquire) } else { 0 };
+            let flushed = (|| {
+                a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+                a.value += 1;
+                a.queue.Signal(&a.fence, a.value)?;
+                if a.fence.GetCompletedValue() < a.value {
+                    a.fence.SetEventOnCompletion(a.value, a.event)?;
+                    if WaitForSingleObject(a.event, INFINITE) != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                        return Err(windows::core::Error::from_thread());
+                    }
+                }
+                let completed = a.fence.GetCompletedValue();
+                if completed == u64::MAX {
+                    device.GetDeviceRemovedReason()?;
+                    return Err(windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED));
+                }
+                if completed < a.value {
+                    return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+                }
+                Ok(())
+            })();
+            if let Err(error) = flushed {
+                // A command list may still be executing. Do not submit it
+                // again unless its last fence is known complete.
+                a.failed = Some(error.code());
+                return Err(error);
+            }
+            a.covered = covering;
         }
     }
     let us = started.elapsed().as_micros() as u64;
+    drop(aside);
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
         tracing::info!(
+            reused_mapping_fences = REUSED.load(Ordering::Relaxed),
             "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
             MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
@@ -9881,6 +9925,19 @@ fn stutter_log() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_STUTTER_LOG"))
 }
 
+/// Hold back only the normal streaming catch-up burst after a slow present.
+static TEXTURE_BURST_AFTER_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn stream_pacing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STUTTER_PACING"))
+}
+
+pub(crate) fn hold_texture_burst() -> bool {
+    let until = TEXTURE_BURST_AFTER_MS.load(Ordering::Relaxed);
+    until != 0 && coarse_ms() < until
+}
+
 /// How much of a gap between presents was not spent inside `present_planes`
 /// or inside the swap chain's own `Present` call.
 fn gap_before_layer_ms(ms: u64, layer_ms: u64, present_ms: u64) -> u64 {
@@ -9938,11 +9995,16 @@ impl Meter {
         if status != S_OK {
             return false;
         }
-        if stutter_log() {
+        let log_stutter = stutter_log();
+        let pace_streaming = stream_pacing();
+        if log_stutter || pace_streaming {
             let now = std::time::Instant::now();
             if let Some(last) = self.last_success.replace(now) {
                 let ms = (now - last).as_millis() as u64;
-                if ms >= 500 {
+                if pace_streaming && ms >= 120 {
+                    TEXTURE_BURST_AFTER_MS.store(coarse_ms().saturating_add(500), Ordering::Relaxed);
+                }
+                if log_stutter && ms >= 500 {
                     let since_submission_ms = coarse_ms().saturating_sub(LAST_SUBMITTED_MS.load(Ordering::Relaxed));
                     let before_layer_ms = gap_before_layer_ms(ms, layer_ms, present_ms);
                     tracing::info!(
@@ -10133,6 +10195,11 @@ impl Meter {
                         hudless,
                         "FSR 3.1 frame generation (VICTORY_FSR_FRAMEGEN=1)"
                     );
+                }
+                crate::pool::pressure_sample();
+                let [normal, early] = crate::draw::TEXTURE_STREAMING_BUSY.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                if normal != 0 || early != 0 {
+                    tracing::info!(normal, early, "texture passes deferred to an active pass of the same heap");
                 }
                 if crate::resource::held_only() {
                     let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
@@ -12227,7 +12294,8 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(vram_keep(8 * gib, 5 * gib).0, 600_000);
         assert_eq!(vram_keep(8 * gib, 6 * gib).0, 8_000);
         assert_eq!(vram_keep(8 * gib, 7 * gib).0, 5_000);
-        assert_eq!(vram_keep(8 * gib, 8 * gib).0, 3_500);
+        assert_eq!(vram_keep(8 * gib, 7_600 * (1 << 20)).0, 3_500);
+        assert_eq!(vram_keep(8 * gib, 8 * gib), (3_500, 8 * gib - (8 * gib / 100 * 78)));
     }
 
     #[test]

@@ -190,6 +190,31 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+/// A manual streaming cap replaces the automatic staging policy. With
+/// VICTORY_STREAM_PRESSURE=1 it still yields to system memory pressure.
+pub(crate) fn streaming_limit(bytes: u64, manual: bool, pressure: bool, critical: bool) -> u64 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let guard_manual = *ON.get_or_init(|| crate::switch::on("VICTORY_STREAM_PRESSURE"));
+    if manual {
+        manual_streaming_limit(bytes, guard_manual, pressure, critical)
+    } else {
+        prefetch_limit(bytes, pressure, critical, limited_host_ram(), crate::texture::live_staging_bytes())
+    }
+}
+
+fn manual_streaming_limit(bytes: u64, guard: bool, pressure: bool, critical: bool) -> u64 {
+    if guard { prefetch_limit(bytes, pressure, critical, false, 0) } else { bytes }
+}
+
+#[test]
+fn manual_streaming_cap_preserves_tuning_until_memory_is_under_pressure() {
+    assert_eq!(manual_streaming_limit(128 * MIB, true, false, false), 128 * MIB);
+    assert_eq!(manual_streaming_limit(128 * MIB, true, true, false), 64 * MIB);
+    assert_eq!(manual_streaming_limit(128 * MIB, true, true, true), 16 * MIB);
+    assert_eq!(manual_streaming_limit(8 * MIB, true, true, true), 8 * MIB);
+    assert_eq!(manual_streaming_limit(128 * MIB, false, true, true), 128 * MIB);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
