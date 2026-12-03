@@ -74,6 +74,11 @@ fn mask(first: u32, n: u32) -> u64 {
     (if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }) << first
 }
 
+/// The first slot of `n` free ones in a row among those `used`.
+fn free_run(used: u64, n: u32) -> Option<u32> {
+    (0..=SLOTS - n).find(|&first| used & mask(first, n) == 0)
+}
+
 impl Pool {
     /// The slots of buffers only the pool holds any more are free again.
     fn reclaim(&mut self) {
@@ -91,11 +96,10 @@ impl Pool {
 
     /// A block and its first slot of `n` free ones in a row.
     fn room(&self, n: u32) -> Option<(usize, u32)> {
-        self.blocks.iter().enumerate().find_map(|(b, block)| {
-            (0..=SLOTS - n)
-                .find(|&first| block.used & mask(first, n) == 0)
-                .map(|first| (b, first))
-        })
+        self.blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, block)| free_run(block.used, n).map(|first| (b, first)))
     }
 
     /// Room for `n` slots: in a block there, else after a reclaim, else in a
@@ -246,18 +250,11 @@ mod tests {
 
     #[test]
     fn room_finds_runs_of_free_slots() {
-        let mut pool = Pool::default();
-        assert_eq!(pool.room(1), None, "no blocks");
-        // A block without a heap: `room` looks at the bits alone.
-        pool.blocks.push(Block {
-            // SAFETY: `room` never touches the heap.
-            heap: unsafe { std::mem::zeroed() },
-            used: 0b1011,
-        });
-        assert_eq!(pool.room(1), Some((0, 2)));
-        assert_eq!(pool.room(2), Some((0, 4)));
-        pool.blocks[0].used = u64::MAX >> 1;
-        assert_eq!(pool.room(1), Some((0, 63)));
-        assert_eq!(pool.room(2), None);
+        // Slots 0, 1 and 3 used.
+        assert_eq!(free_run(0b1011, 1), Some(2));
+        assert_eq!(free_run(0b1011, 2), Some(4));
+        // Only the last slot is free.
+        assert_eq!(free_run(u64::MAX >> 1, 1), Some(63));
+        assert_eq!(free_run(u64::MAX >> 1, 2), None);
     }
 }

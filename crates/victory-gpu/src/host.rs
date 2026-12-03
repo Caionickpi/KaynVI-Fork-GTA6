@@ -10201,6 +10201,10 @@ impl Meter {
                 if normal != 0 || early != 0 {
                     tracing::info!(normal, early, "texture passes deferred to an active pass of the same heap");
                 }
+                let staging_lookup = crate::draw::TEXTURE_STAGING_LOOKUP_BUSY.swap(0, Ordering::Relaxed);
+                if staging_lookup != 0 {
+                    tracing::info!(staging_lookup, "texture passes deferred while the staging table was busy");
+                }
                 if crate::resource::held_only() {
                     let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                     let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));

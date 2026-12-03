@@ -1691,8 +1691,35 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
+    lookup_staged(resource, true).unwrap_or(false)
+}
+
+/// Whether the texture has staging. A paced speculative pass can defer if
+/// another thread is allocating and mapping a staging buffer under this lock.
+pub(crate) fn lookup_staged(resource: This, wait: bool) -> Option<bool> {
+    let map = staging_lookup_lock(&STAGING, wait)?;
+    Some(map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize))))
+}
+
+fn staging_lookup_lock<T>(map: &std::sync::Mutex<T>, wait: bool) -> Option<std::sync::MutexGuard<'_, T>> {
+    if wait {
+        return Some(map.lock().unwrap_or_else(|error| error.into_inner()));
+    }
+    match map.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[test]
+fn optional_staging_lookup_defers_while_a_texture_is_allocated() {
+    let table = std::sync::Mutex::new(7);
+    let held = table.lock().unwrap();
+    assert!(staging_lookup_lock(&table, false).is_none());
+    drop(held);
+    assert_eq!(*staging_lookup_lock(&table, false).unwrap(), 7);
+    assert_eq!(*staging_lookup_lock(&table, true).unwrap(), 7);
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,

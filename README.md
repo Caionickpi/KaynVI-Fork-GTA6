@@ -16,9 +16,11 @@
 
 ---
 
-## Estado atual (Pass 29 - 2026-12-02)
+## Launcher KaynVI para Windows
 
-O fork já roda GTA VI de forma contínua inclusive no centro de **Vice City** (até `11.421 draws/frame`) em uma placa de **8 GB de VRAM** (`RX 7600`), com **FSR 3.1 Frame Generation** contínuo em gameplay (`failed=0`) e streaming de texturas estável sem crash de orçamento WDDM. Em rotas equilibradas fora de live, chega a **30–40 FPS** com Frame Generation; em carga pesada (`8.000+ draws` + OBS transmitindo no mesmo 6-core), mantém **~21 FPS** com FrameGen (`~10,7 FPS` nativo).
+O launcher permite selecionar a pasta ou executável da sua cópia, o perfil, a resolução e o Frame Generation. Seu progresso e os logs ficam no perfil do Windows.
+
+[Baixar a release do KaynVI](https://github.com/Caionickpi/KaynVI-Fork-GTA6/releases/tag/kaynvi-launcher-v0.1.0) · [Tutorial de instalação](docs/launcher.md)
 
 ### Hardware de teste
 
@@ -62,35 +64,18 @@ Os ajustes de streaming, reaproveitamento de heaps e instrumentação de stutter
 
 Para comparar sessões na mesma rota, habilite `VICTORY_STUTTER_LOG=1` e mantenha `victory_gpu::host=info` no `RUST_LOG`. O evento `slow texture streaming pass` inclui o orçamento do passe e o slot mais demorado. O orçamento é verificado entre slots, então uma operação individual ainda pode excedê-lo.
 
-## Métricas (logs reais)
+## Métricas recentes
 
-> Comparações **direcionais** entre cenas e presets diferentes. Os logs do Pass 27 e Pass 28 foram gravados com **live em andamento (OBS)** no mesmo Ryzen 5 5600.
+Medições na RX 7600 com Ryzen 5 5600 e saída de 1664 × 936, feitas pelo script urbano de teste com o runtime compilado para essa CPU. A duração e as pausas abaixo consideram o intervalo entre a primeira e a última janela com mais de 1.000 draws por quadro. Cada janela de telemetria agrega vários frames. Os percursos foram diferentes.
 
-| Sessão / Log | Cenário (`draws`) | FPS nativo (med / máx) | Com FSR FG (~2x) | Observação verificada |
-|---|---|---:|---:|---|
-| `last-run-pass15-20261201-173103.log` | Mundo aberto sem FG | 15,0 fps (p90 18,4) | — | Copy-back reduzido ~4x; base golden |
-| `last-run-pass17-fsrfg-20261201-194448.log` | 6.000+ draws, FG ligado | 10,9 fps | ~22 fps (c/ hitches) | Primeiro log com FSR 3.1 FG |
-| `last-run-pass27-fsrfg-20261202-041351.log` | Vice City 32 min + live (`6.968` med / `10.959` máx draws) | 9,6 / 16,3 fps | ~19–32 fps | `TextureQueue` zerou (`0 due`); `heap_buf` 13,6 ms |
-| `last-run-pass28-fsrfg-20261202-050155.log` | Casa do Jason + live (`8.146` med / `11.421` máx draws) | 10,7 / 15,8 fps | ~21–31 fps | `relay_fetch = 0,0 ms`; gargalo virou `heap_buf` (`18,8 ms` med / `31,5 ms` máx) |
+| Sessão | Intervalo de gameplay | FPS nativos medianos | p95 do tempo médio por janela | Pico VRAM local | Amostras acima do orçamento |
+|---|---:|---:|---:|---:|---:|
+| Pass 38 restaurado | 26m05s | 13,8 | 240 ms | 6.627 MiB | 1/353 |
+| Pass 38 com limite de tempo no streaming | 33m50s | 13,6 | 222 ms | 6.419 MiB | 0/576 |
 
-## Próximo foco rumo aos 30 FPS nativos (60 FG)
+O DXGI informa o orçamento de memória local do processo. As amostras de VRAM incluem a sessão inteira. Os FPS da tabela são nativos. Na segunda sessão, 707 passes de streaming foram registrados; 13 tiveram um único slot de 500 ms ou mais (5 acima de 1 s, 3 acima de 2 s, máximo de 3.069 ms). A primeira sessão é anterior a essa instrumentação e não tem contagem comparável.
 
-1. Medir no **Pass 29** a queda real de `heap_buf_ms` (alvo: `< 5 ms` nos passes intermediários) e de `prep_ms` com `VICTORY_CARD_AWAKE=0` + `VICTORY_TITLE_PRIORITIES=0`.
-2. Atacar `relay_land` (~24 ms) e `copies_ms` (~13,8 ms), reduzindo trabalho restante de cópia/sync por draw sem regredir texturas em Vice City.
-
-## Como rodar
-
-Os launchers ficam na pasta de trabalho do GTA VI (fora do repo, na máquina do teste):
-
-```powershell
-# Pass 29 + FSR 3.1 Frame Generation (Preset balanced: 1664x936)
-.\run-pass29-fsr-fg.ps1 -Preset balanced -Fullscreen
-
-# Pass 29 + FSR 3.1 Frame Generation (Preset performance: 1280x720)
-.\run-pass29-fsr-fg.ps1 -Preset performance -Fullscreen
-```
-
-> Ajuste caminhos de `Exe`, `SsdOverlay` e `VICTORY_FIDELITYFX_DIR` conforme sua máquina. O repo não inclui jogo nem DLLs proprietárias do jogo.
+O lançamento inclui um ajuste de contenção na tabela de staging de texturas, motivado pelos passes lentos da segunda sessão. O efeito desse ajuste ainda precisa ser medido em uma rota comparável.
 
 ## Build
 

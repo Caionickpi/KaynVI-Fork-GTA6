@@ -227,6 +227,7 @@ const BAKE_PIXEL_SHADERS: [&str; 4] =
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static TEXTURE_STREAMING_BUSY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) static TEXTURE_STAGING_LOOKUP_BUSY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Whether a buffer range a shader names through an unordered access view
@@ -2859,9 +2860,10 @@ impl State {
                 && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
+            let show_after = crate::descriptor::host::show_after();
             let late = !shows_other
                 && !baking
-                && crate::descriptor::host::show_after()
+                && show_after
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
             let view = heap.handle(index).and_then(|handle| {
                 if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
@@ -2891,7 +2893,14 @@ impl State {
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
+            let defer_lookup = pace_streaming && !required && (show_after || shows_other);
+            let Some(tabled) = crate::texture::lookup_staged(resource, !defer_lookup) else {
+                // Leave the slot and its pending upload intact. A draw's
+                // required upload and the decoration bake can still wait.
+                TEXTURE_STAGING_LOOKUP_BUSY.fetch_add(1, Ordering::Relaxed);
+                served = false;
+                break;
+            };
             // The host copy holds these very bytes: nothing to upload.
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),

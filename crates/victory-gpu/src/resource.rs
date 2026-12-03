@@ -1249,10 +1249,25 @@ struct Hosted {
 /// bytes.
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
-    })
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| std::env::var_os("VICTORY_HELD_LEVELS").map(|v| v != "0"));
+    if let Some(on) = env {
+        return on && !crate::tiles::wanted();
+    }
+    static BUDGET_DECIDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&on) = BUDGET_DECIDED.get() {
+        return on;
+    }
+    if let Some([budget, ..]) = crate::host::host().and_then(|h| h.video_memory()) {
+        // On tight local budgets, keeping every first-level view resident
+        // fills the card over long sessions. Prefer eviction headroom on
+        // 8 GB-class adapters; explicit VICTORY_HELD_LEVELS overrides.
+        let on = budget > (8u64 << 30) && !crate::tiles::wanted();
+        let _ = BUDGET_DECIDED.set(on);
+        return on;
+    }
+    // Budget unknown yet: be conservative on memory.
+    false
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
