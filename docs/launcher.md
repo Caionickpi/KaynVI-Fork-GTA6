@@ -1,9 +1,12 @@
 # Instalação do KaynVI
 
-1. Baixe `KaynVI-Windows-x64.zip` na [release do KaynVI](https://github.com/Caionickpi/KaynVI-Fork-GTA6/releases/tag/kaynvi-launcher-v0.1.0) e extraia o ZIP inteiro em uma pasta.
+1. Baixe `KaynVI-Windows-x64.zip` na [release do KaynVI](https://github.com/Caionickpi/KaynVI-Fork-GTA6/releases/tag/kaynvi-launcher-v0.1.1) e extraia o ZIP inteiro em uma pasta.
 2. Abra `KaynVI.exe` e selecione a pasta da sua cópia extraída ou o arquivo `game_scarlett_master.exe`. Deixe os demais arquivos da sua cópia juntos na pasta do jogo.
-3. Comece no perfil **Balanceado** com resolução automática (1664 × 936) ou escolha a saída manualmente. **Desempenho** prioriza fluidez e recomenda 1280 × 720. **Qualidade** recomenda 1920 × 1080. A resolução manual tem prioridade. Os perfis são do KaynVI.
-4. Clique em **Iniciar jogo**. O primeiro carregamento pode levar mais tempo. Use o botão de logs para localizar os horários e as mensagens da sua sessão.
+3. **Instalação híbrida (opcional):** se o jogo fica num HDD e os RPFs grandes (`levels.rpf`, `anim.rpf`, `navmeshes.rpf` etc.) estão espelhados num SSD, preencha **Overlay SSD** com essa pasta — por exemplo `C:\GTA6-SSD-Hot`. O runtime lê primeiro do SSD e usa o HDD para o que faltar. Se o jogo inteiro está num disco só, deixe o campo vazio.
+4. Comece no perfil **Balanceado** com resolução automática (1664 × 936) ou escolha a saída manualmente. **Desempenho** prioriza fluidez e recomenda 1280 × 720. **Qualidade** recomenda 1920 × 1080. A resolução manual tem prioridade. Os perfis são do KaynVI.
+5. Clique em **Iniciar jogo**. O primeiro carregamento pode levar mais tempo. Use o botão de logs para localizar os horários e as mensagens da sua sessão.
+
+Cache, saves e logs continuam em `%LOCALAPPDATA%\victory\cache`, `%LOCALAPPDATA%\victory\data` e `%LOCALAPPDATA%\KaynVI\Logs`; são os mesmos do script de teste. O launcher não move nem apaga sua cópia do jogo: ele só lê os arquivos.
 
 ## Frame Generation
 

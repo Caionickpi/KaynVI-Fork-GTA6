@@ -31,6 +31,7 @@ internal sealed class Launcher : Form
     private static readonly string[] Outputs = ["Automática", "1280x720", "1664x936", "1920x1080", "2560x1440", "3840x2160"];
 
     private readonly TextBox gamePath = PathInput("Pasta ou executável do jogo");
+    private readonly TextBox overlayPath = PathInput("Pasta do overlay SSD (opcional)");
     private readonly TextBox fidelityFxPath = PathInput("Pasta das DLLs AMD FidelityFX");
     private readonly ComboBox profile = Choice("Perfil do KaynVI");
     private readonly ComboBox resolution = Choice("Resolução da imagem");
@@ -48,8 +49,8 @@ internal sealed class Launcher : Form
     {
         Text = "KaynVI";
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(824, 722);
-        MinimumSize = new Size(750, 760);
+        ClientSize = new Size(824, 760);
+        MinimumSize = new Size(750, 800);
         AutoScaleMode = AutoScaleMode.Font;
         BackColor = Canvas;
         ForeColor = TextColor;
@@ -65,7 +66,7 @@ internal sealed class Launcher : Form
         heading.Controls.Add(Caption("Configure e inicie o jogo em uma única janela.", 11, Muted), 0, 1);
         root.Controls.Add(heading, 0, 0);
 
-        var source = Section([27, 28, 38]);
+        var source = Section([27, 28, 38, 22, 38]);
         source.Controls.Add(Caption("Arquivos do jogo", 13, TextColor, true), 0, 0);
         source.Controls.Add(Caption("Selecione a pasta que contém game_scarlett_master.exe.", 10, Muted), 0, 1);
         var browseGame = Action("Pasta…");
@@ -73,6 +74,10 @@ internal sealed class Launcher : Form
         var browseExe = Action("Arquivo…");
         browseExe.Click += (_, _) => BrowseTitle();
         source.Controls.Add(PathRow(gamePath, browseGame, browseExe), 0, 2);
+        source.Controls.Add(Caption("Overlay SSD (opcional): espelho dos RPFs grandes, como levels.rpf.", 10, Muted), 0, 3);
+        var browseOverlay = Action("Pasta…");
+        browseOverlay.Click += (_, _) => BrowseFolder(overlayPath, "Selecionar pasta do overlay SSD");
+        source.Controls.Add(PathRow(overlayPath, browseOverlay), 0, 4);
         root.Controls.Add(source, 0, 1);
 
         var graphics = Section([28, 28, 36, 26, 40, 27, 38]);
@@ -145,7 +150,10 @@ internal sealed class Launcher : Form
             string sdkDirectory = frameGeneration.Checked
                 ? Path.GetFullPath(fidelityFxPath.Text.Trim())
                 : "";
-            var plan = new LaunchPlan(title, SelectedOutput, SelectedProfile, frameGeneration.Checked, sdkDirectory);
+            string overlay = overlayPath.Text.Trim();
+            if (overlay.Length > 0)
+                overlay = Path.GetFullPath(overlay);
+            var plan = new LaunchPlan(title, SelectedOutput, SelectedProfile, frameGeneration.Checked, sdkDirectory, overlay);
             plan.Validate(Runtime);
             Directory.CreateDirectory(LaunchPlan.Logs);
             string workingDirectory = Path.Combine(LaunchPlan.DataRoot, "Runtime");
@@ -218,25 +226,49 @@ internal sealed class Launcher : Form
     private void LoadPreferences()
     {
         fidelityFxPath.Text = Path.Combine(AppContext.BaseDirectory, "fidelityfx");
+        bool loaded = false;
         try
         {
             if (File.Exists(PreferencesFile) && JsonSerializer.Deserialize<Preferences>(File.ReadAllText(PreferencesFile)) is { } saved)
             {
                 gamePath.Text = saved.GamePath;
+                overlayPath.Text = saved.OverlayPath ?? DetectOverlay();
                 fidelityFxPath.Text = saved.FidelityFxPath;
                 profile.SelectedIndex = Math.Clamp(saved.Profile, 0, Profile.All.Length - 1);
                 resolution.SelectedIndex = Math.Clamp(saved.Output, 0, Outputs.Length - 1);
                 frameGeneration.Checked = saved.FrameGeneration;
+                loaded = true;
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+        if (!loaded)
+            overlayPath.Text = DetectOverlay();
+    }
+
+    /// The layout this fork was measured with keeps the large RPFs on a second
+    /// drive. Offer that folder when it exists and the user has no preference yet.
+    private static string DetectOverlay()
+    {
+        foreach (DriveInfo drive in DriveInfo.GetDrives())
+        {
+            try
+            {
+                if (drive.DriveType != DriveType.Fixed || !drive.IsReady)
+                    continue;
+                string candidate = Path.Combine(drive.RootDirectory.FullName, "GTA6-SSD-Hot");
+                if (Directory.Exists(candidate))
+                    return candidate;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+        return "";
     }
 
     private void SavePreferences()
     {
         try
         {
-            var saved = new Preferences(gamePath.Text, fidelityFxPath.Text, profile.SelectedIndex,
+            var saved = new Preferences(gamePath.Text, overlayPath.Text, fidelityFxPath.Text, profile.SelectedIndex,
                 resolution.SelectedIndex, frameGeneration.Checked);
             File.WriteAllText(PreferencesFile + ".tmp", JsonSerializer.Serialize(saved));
             File.Move(PreferencesFile + ".tmp", PreferencesFile, overwrite: true);
@@ -244,7 +276,7 @@ internal sealed class Launcher : Form
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 
-    private sealed record Preferences(string GamePath, string FidelityFxPath, int Profile, int Output, bool FrameGeneration);
+    private sealed record Preferences(string GamePath, string? OverlayPath, string FidelityFxPath, int Profile, int Output, bool FrameGeneration);
 
     private static TableLayoutPanel Grid(int[] columns, int[] rows, params int[] fixedColumns)
     {

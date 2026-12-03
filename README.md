@@ -18,9 +18,9 @@
 
 ## Launcher KaynVI para Windows
 
-O launcher permite selecionar a pasta ou executável da sua cópia, o perfil, a resolução e o Frame Generation. Seu progresso e os logs ficam no perfil do Windows.
+O launcher permite selecionar a pasta ou executável da sua cópia, o perfil, a resolução, o Frame Generation e, se você usa uma instalação híbrida, a pasta do overlay SSD. Seu progresso e os logs ficam no perfil do Windows.
 
-[Baixar a release do KaynVI](https://github.com/Caionickpi/KaynVI-Fork-GTA6/releases/tag/kaynvi-launcher-v0.1.0) · [Tutorial de instalação](docs/launcher.md)
+[Baixar a release do KaynVI](https://github.com/Caionickpi/KaynVI-Fork-GTA6/releases/tag/kaynvi-launcher-v0.1.1) · [Tutorial de instalação](docs/launcher.md)
 
 ### Hardware de teste
 

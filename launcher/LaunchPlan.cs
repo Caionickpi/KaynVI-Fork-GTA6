@@ -15,7 +15,13 @@ internal sealed record Profile(string Name, string Resolution, string StageMiB, 
     public override string ToString() => Name;
 }
 
-internal sealed record LaunchPlan(string Title, string Output, Profile Profile, bool FrameGeneration, string FidelityFxDirectory)
+internal sealed record LaunchPlan(
+    string Title,
+    string Output,
+    Profile Profile,
+    bool FrameGeneration,
+    string FidelityFxDirectory,
+    string OverlayDirectory)
 {
     internal const string TitleName = "game_scarlett_master.exe";
     internal static readonly string[] FidelityFxFiles =
@@ -59,6 +65,8 @@ internal sealed record LaunchPlan(string Title, string Output, Profile Profile, 
             throw new InvalidOperationException("victory.exe precisa estar na mesma pasta que KaynVI.exe. Extraia o ZIP inteiro.");
         if (!Avx2.IsSupported)
             throw new InvalidOperationException("O processador precisa oferecer suporte a AVX2.");
+        if (OverlayDirectory.Length > 0 && !Directory.Exists(OverlayDirectory))
+            throw new InvalidOperationException($"A pasta de overlay SSD não existe:\n{OverlayDirectory}");
         if (FrameGeneration)
         {
             var missing = FidelityFxFiles.Where(name => !File.Exists(Path.Combine(FidelityFxDirectory, name))).ToArray();
@@ -87,6 +95,15 @@ internal sealed record LaunchPlan(string Title, string Output, Profile Profile, 
 
         var settings = start.Environment;
         settings["VICTORY_GAME_DIR"] = Path.GetDirectoryName(Title)!;
+        if (OverlayDirectory.Length > 0)
+            settings["VICTORY_GAME_OVERLAY_DIR"] = OverlayDirectory;
+        // The measured preset for the 8 GiB card: use the room the card has,
+        // keep the clocks up, and split DirectStorage between the SSD overlay
+        // and the mechanical drive (4 + 2 instead of one worker per CPU thread).
+        settings["VICTORY_TEXTURE_ROOM_PERCENT"] = "96";
+        settings["VICTORY_CARD_AWAKE"] = "1";
+        settings["VICTORY_DSTORAGE_WORKERS"] = "4";
+        settings["VICTORY_DSTORAGE_HDD_WORKERS"] = "2";
         settings["VICTORY_OUTPUT"] = Output;
         settings["VICTORY_UPSCALER"] = FrameGeneration ? "7" : "6";
         settings["VICTORY_FSR_FRAMEGEN"] = FrameGeneration ? "1" : "0";
