@@ -66,7 +66,7 @@ Para comparar sessões na mesma rota, habilite `VICTORY_STUTTER_LOG=1` e mantenh
 
 ## Métricas recentes
 
-Medições na RX 7600 com Ryzen 5 5600 e saída de 1664 × 936, feitas pelo script urbano de teste com o runtime compilado para essa CPU. A duração e as pausas abaixo consideram o intervalo entre a primeira e a última janela com mais de 1.000 draws por quadro. Cada janela de telemetria agrega vários frames. Os percursos foram diferentes.
+Medições na RX 7600 com Ryzen 5 5600 e saída de 1664 × 936, feitas pelo script urbano de teste com o runtime compilado para essa CPU. A duração considera o intervalo entre a primeira e a última janela com mais de 1.000 draws por quadro; os passes citados abaixo foram contados nesse mesmo intervalo. Cada janela de telemetria agrega vários frames. Os percursos foram diferentes.
 
 | Sessão | Intervalo de gameplay | FPS nativos medianos | p95 do tempo médio por janela | Pico VRAM local | Amostras acima do orçamento |
 |---|---:|---:|---:|---:|---:|
