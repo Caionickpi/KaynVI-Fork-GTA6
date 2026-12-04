@@ -162,6 +162,26 @@ fn overlay_root() -> Option<&'static [u16]> {
         .as_deref()
 }
 
+/// Optional cold directory (`VICTORY_GAME_COLD_DIR`) used when a regular file
+/// is absent from both the SSD overlay and `G:`'s own folder. Lets a hybrid
+/// install keep the executable and the hot archives on the SSD while the
+/// archives that do not fit stay on the HDD.
+fn cold_root() -> Option<&'static [u16]> {
+    static COLD: std::sync::OnceLock<Option<Vec<u16>>> = std::sync::OnceLock::new();
+    COLD
+        .get_or_init(|| {
+            let raw = std::env::var_os("VICTORY_GAME_COLD_DIR")?;
+            let path = Path::new(&raw);
+            if path.as_os_str().is_empty() || !path.is_dir() {
+                tracing::warn!(cold = %path.display(), "VICTORY_GAME_COLD_DIR is not an existing directory; ignored");
+                return None;
+            }
+            tracing::info!(cold = %path.display(), "virtual drive G: cold fallback active (VICTORY_GAME_COLD_DIR)");
+            Some(root_wide(path))
+        })
+        .as_deref()
+}
+
 fn build_host_path(prefix: &[u16], root: &[u16], tail: &[u16]) -> Vec<u16> {
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
@@ -195,7 +215,7 @@ fn host_regular_file_exists(nul_wide: &[u16]) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
 }
 
-fn overlay_candidate_for(path: &[u16], ov_root: &[u16]) -> Option<Vec<u16>> {
+fn tier_candidate_for(path: &[u16], root: &[u16]) -> Option<Vec<u16>> {
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
@@ -214,7 +234,7 @@ fn overlay_candidate_for(path: &[u16], ov_root: &[u16]) -> Option<Vec<u16>> {
     if tail.is_empty() || tail == [u16::from(b'\\')] || tail == [u16::from(b'/')] {
         return None;
     }
-    let candidate = build_host_path(prefix, ov_root, tail);
+    let candidate = build_host_path(prefix, root, tail);
     host_regular_file_exists(&candidate).then_some(candidate)
 }
 
@@ -232,7 +252,7 @@ pub(crate) fn is_in_overlay(path: *const u16) -> bool {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
-    overlay_candidate_for(slice, ov_root).is_some()
+    tier_candidate_for(slice, ov_root).is_some()
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
@@ -250,11 +270,13 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }
     let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
     let letter = u16::from(letter.to_ascii_uppercase());
-    if letter == u16::from(b'G')
-        && let Some(ov_root) = overlay_root()
-        && let Some(found) = overlay_candidate_for(path, ov_root)
-    {
-        return Some(found);
+    if letter == u16::from(b'G') {
+        // SSD overlay first, then the HDD folder that only fills the gaps.
+        for root in [overlay_root(), cold_root()].into_iter().flatten() {
+            if let Some(found) = tier_candidate_for(path, root) {
+                return Some(found);
+            }
+        }
     }
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
@@ -1098,7 +1120,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_candidate_redirects_existing_g_files_and_ignores_missing_or_dirs() {
+    fn tier_candidate_redirects_existing_g_files_and_ignores_missing_or_dirs() {
         let overlay = tempfile::tempdir().unwrap();
         let sub = overlay.path().join("data").join("weapons");
         std::fs::create_dir_all(&sub).unwrap();
@@ -1108,14 +1130,46 @@ mod tests {
 
         let hit = w(r"G:\data\weapons\ttdb_weapons.ttpf");
         let hit_no_nul = &hit[..hit.len() - 1];
-        assert!(overlay_candidate_for(hit_no_nul, &ov_root).is_some());
+        assert!(tier_candidate_for(hit_no_nul, &ov_root).is_some());
 
         // Missing file falls back to None (so G: HDD root handles it).
         let miss = w(r"G:\levels.rpf");
-        assert!(overlay_candidate_for(&miss[..miss.len() - 1], &ov_root).is_none());
+        assert!(tier_candidate_for(&miss[..miss.len() - 1], &ov_root).is_none());
 
         // Directory path must NOT be redirected (directory listings stay on G:).
         let dir_path = w(r"G:\data\weapons");
-        assert!(overlay_candidate_for(&dir_path[..dir_path.len() - 1], &ov_root).is_none());
+        assert!(tier_candidate_for(&dir_path[..dir_path.len() - 1], &ov_root).is_none());
+    }
+
+    #[test]
+    #[ignore = "sets VICTORY_GAME_* for the whole process; run alone with --ignored"]
+    fn cold_fallback_serves_missing_g_files_before_the_drive_root() {
+        let overlay = tempfile::tempdir().unwrap();
+        let cold = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(overlay.path().join("levels.rpf"), b"hot").unwrap();
+        std::fs::write(cold.path().join("levels.rpf"), b"cold duplicate").unwrap();
+        std::fs::write(cold.path().join("audio.rpf"), b"cold").unwrap();
+        // SAFETY: run alone (`--ignored --test-threads=1`), before the first
+        // G: lookup initializes the overlay/cold roots.
+        unsafe {
+            std::env::set_var("VICTORY_GAME_OVERLAY_DIR", overlay.path());
+            std::env::set_var("VICTORY_GAME_COLD_DIR", cold.path());
+        }
+        mount_at('G', root.path());
+
+        let tr = |s: &str| translate(&w(s)[..s.encode_utf16().count()]).map(|v| text(&v));
+        assert_eq!(
+            tr(r"G:\levels.rpf"),
+            Some(format!(r"{}\levels.rpf", overlay.path().display()))
+        );
+        assert_eq!(
+            tr(r"G:\audio.rpf"),
+            Some(format!(r"{}\audio.rpf", cold.path().display()))
+        );
+        assert_eq!(
+            tr(r"G:\missing.rpf"),
+            Some(format!(r"{}\missing.rpf", root.path().display()))
+        );
     }
 }

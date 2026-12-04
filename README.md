@@ -18,9 +18,9 @@
 
 ## Launcher KaynVI para Windows
 
-O launcher permite selecionar a pasta ou executável da sua cópia, o perfil, a resolução, o Frame Generation e, se você usa uma instalação híbrida, a pasta do overlay SSD. Seu progresso e os logs ficam no perfil do Windows.
+O launcher permite selecionar a pasta principal do jogo, uma pasta complementar para os arquivos do HDD, o perfil, a resolução, o modo de tela e o Frame Generation. Seu progresso e os logs ficam no perfil do Windows.
 
-[Baixar a release do KaynVI](https://github.com/Caionickpi/KaynVI-Fork-GTA6/releases/tag/kaynvi-launcher-v0.1.1) · [Tutorial de instalação](docs/launcher.md)
+[Baixar a release do KaynVI](https://github.com/Caionickpi/KaynVI-Fork-GTA6/releases/latest) · [Tutorial de instalação](docs/launcher.md)
 
 ### Hardware de teste
 
@@ -29,7 +29,7 @@ O launcher permite selecionar a pasta ou executável da sua cópia, o perfil, a 
 | CPU | AMD Ryzen 5 5600 (6c/12t, Zen 3) |
 | GPU | AMD Radeon RX 7600 8 GB (Resizable BAR / SAM ativo; budget WDDM observado ~6,6–6,8 GB) |
 | RAM | 24 GB DDR4 |
-| SSD OS | WD Green 480 GB (overlay do jogo em `C:\GTA6-SSD-Hot`) |
+| SSD OS | WD Green 480 GB (jogo em `C:\GTA6-SSD-Hot`) |
 | HDD jogo | Seagate 500 GB (`F:\GTA VI\...`) |
 | OS | Windows 11 25H2 x64 (build 26200) |
 

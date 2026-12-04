@@ -2689,6 +2689,18 @@ impl State {
             Some(preparation) if override_budget.is_none() => streaming_upload_budget(span, preparation),
             _ => span,
         };
+        // After a hitch (hold_burst, VICTORY_STUTTER_PACING): keep the pass
+        // short so the recording thread gets back to frames sooner. The
+        // backlog drains slower for the hold's half second instead of
+        // costing another long frame at every camera turn.
+        static BURST_SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let span = if hold_burst && override_budget.is_none() {
+            span.min(std::time::Duration::from_millis(*BURST_SPAN_MS.get_or_init(|| {
+                std::env::var("VICTORY_BURST_SPAN_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(40)
+            })))
+        } else {
+            span
+        };
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
         let mut previous_slot = None;

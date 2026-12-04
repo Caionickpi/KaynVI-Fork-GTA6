@@ -1,6 +1,7 @@
 ﻿param(
-    [string]$Exe = 'F:\GTA VI\Build\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe',
+    [string]$Exe = 'C:\GTA6-SSD-Hot\game_scarlett_master.exe',
     [string]$SsdOverlay = 'C:\GTA6-SSD-Hot',
+    [string]$ColdBase = 'F:\GTA VI\Build\GTA6.Xbox.v1.0.2.1-CYBERLEEK',
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
     [ValidateSet('performance', 'balanced', 'quality')][string]$Preset = 'performance',
     [ValidateSet('', '1280x720', '1664x936', '1920x1080')][string]$Output = '',
@@ -163,6 +164,9 @@ $settings = @{
 
 if (Test-Path $SsdOverlay) {
     $settings.VICTORY_GAME_OVERLAY_DIR = $SsdOverlay
+}
+if (Test-Path $ColdBase) {
+    $settings.VICTORY_GAME_COLD_DIR = $ColdBase
 }
 
 if (-not $Cap30) {
