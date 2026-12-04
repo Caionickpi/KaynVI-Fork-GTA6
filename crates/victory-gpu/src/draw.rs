@@ -3997,6 +3997,12 @@ impl State {
                         host.make_null(index);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
+                            // The record the draw reads is unwritten or being
+                            // rewritten (a streaming burst mid-table): this
+                            // table's cached bindings may name records as they
+                            // were before it, so the next draw re-derives every
+                            // entry from the records as they are then.
+                            self.fresh_tables.remove(&key);
                         }
                     }
                 }
