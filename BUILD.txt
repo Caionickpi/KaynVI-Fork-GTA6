@@ -1,0 +1,1 @@
+larp.exe built from github.com/iceboerg00/larp-amd, tag amd-4.6, commit d9a350d (Windows x64, Rust 1.98.1, MSVC). What changed since 4.5.1: see the release notes of amd-4.6.

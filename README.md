@@ -1,100 +1,76 @@
 <div align="center">
 
-# 🎮 KaynVI-Fork-GTA6
+# 🎮 KaynVI Port — AMD Edition (GTA VI)
 
-**Fork do VIctory focado em rodar GTA VI em PCs intermediários (8 GB VRAM), com otimizações reais de CPU/GPU/RAM/VRAM e FSR 3.1 Frame Generation.**
+**Build customizada e otimizada para GPUs AMD (especialmente placas de 8 GB VRAM como RX 7600 / RX 6600–6750 XT), com foco em estabilidade de longa duração, zero tela preta no FSR Frame Generation e fluidez real em PCs intermediários.**
 
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=for-the-badge&logo=windows)](https://github.com/Caionickpi/KaynVI-Fork-GTA6)
-[![Target GPU](https://img.shields.io/badge/GPU%20alvo-RX%207600%208GB-FF2A85?style=for-the-badge&logo=amd)](https://github.com/Caionickpi/KaynVI-Fork-GTA6)
-[![Built With](https://img.shields.io/badge/Built%20With-Rust-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
-[![Live on Kick](https://img.shields.io/badge/Kick-kaynvi-53FC18?style=for-the-badge&logo=kick&logoColor=black)](https://kick.com/kaynvi)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6?style=for-the-badge&logo=windows)](https://github.com/Caionickpi/KaynVI-Fork-GTA6)
+[![AMD Only](https://img.shields.io/badge/GPU-SOMENTE%20AMD%20(RDNA2%20%2F%20RDNA3%20%2F%20RDNA4)-ED1C24?style=for-the-badge&logo=amd)](https://github.com/Caionickpi/KaynVI-Fork-GTA6)
+[![Base](https://img.shields.io/badge/Base-larp--amd%20v4.6-FF6B00?style=for-the-badge)](https://github.com/iceboerg00/larp-amd)
+[![YouTube](https://img.shields.io/badge/YouTube-KaynVI-FF0000?style=for-the-badge&logo=youtube)](https://github.com/Caionickpi/KaynVI-Fork-GTA6)
 [![X](https://img.shields.io/badge/X-@kaynvi__pc-000000?style=for-the-badge&logo=x)](https://x.com/kaynvi_pc)
 
 </div>
 
-> ⚠️ **Aviso:** este repositório **não contém arquivos do jogo**. É um projeto de pesquisa de camada de compatibilidade/runtime.
+> ⚠️ **IMPORTANTE — SOMENTE AMD POR ENQUANTO:**  
+> Esta nova fase do **KaynVI Port** foi totalmente migrada e afinada **exclusivamente para GPUs AMD** (Radeon RX 6000 / RX 7000 / RX 9000). **Não é recomendada para placas NVIDIA nesta versão.**  
+> Este repositório **não contém arquivos do jogo** — é apenas o runtime/camada de compatibilidade e configurações prontas.
 
 ---
 
-## Launcher KaynVI para Windows
+## 📥 Download da Release
 
-O launcher permite selecionar a pasta principal do jogo, uma pasta complementar para os arquivos do HDD, o perfil, a resolução, o modo de tela e o Frame Generation. Seu progresso e os logs ficam no perfil do Windows.
+Baixe o pacote pronto (já pré-configurado para AMD 8 GB VRAM):  
+👉 **[Baixar KaynVI Port — AMD Edition (Latest Release)](https://github.com/Caionickpi/KaynVI-Fork-GTA6/releases/latest)**
 
-[Baixar a release do KaynVI](https://github.com/Caionickpi/KaynVI-Fork-GTA6/releases/latest) · [Tutorial de instalação](docs/launcher.md)
+### Como instalar e jogar
+1. Extraia o `.zip` da release em uma pasta limpa no SSD (ex.: `C:\KaynVI-AMD`).
+2. Execute `configure.cmd` uma vez para apontar a pasta do jogo (`game_scarlett_master.exe`).
+3. Abra o jogo pelo **`series-s.cmd`** (perfil recomendado para placas de 8 GB VRAM) ou `series-x.cmd` (12 GB+ VRAM).
+4. Na **primeira abertura**, aguarde a compilação inicial dos shaders (10–25 min dependendo da CPU). Nas aberturas seguintes entra em segundos.
 
-### Hardware de teste
+---
 
+## 📊 Comparativo de Desempenho (Antes vs. Agora no meu PC)
+
+### Hardware de teste (PC do KaynVI)
 | Componente | Especificação |
 |---|---|
-| CPU | AMD Ryzen 5 5600 (6c/12t, Zen 3) |
-| GPU | AMD Radeon RX 7600 8 GB (Resizable BAR / SAM ativo; budget WDDM observado ~6,6–6,8 GB) |
-| RAM | 24 GB DDR4 |
-| SSD OS | WD Green 480 GB (jogo em `C:\GTA6-SSD-Hot`) |
-| HDD jogo | Seagate 500 GB (`F:\GTA VI\...`) |
-| OS | Windows 11 25H2 x64 (build 26200) |
+| **CPU** | AMD Ryzen 5 5600 (6c/12t, Zen 3) |
+| **GPU** | AMD Radeon RX 7600 8 GB (RDNA 3, driver `32.0.32029.2010`) |
+| **RAM** | 24 GB DDR4 |
+| **Armazenamento** | Híbrido — SSD SATA `C:\GTA6-SSD-Hot` (arquivos quentes) + HDD `F:` (`audio.rpf`, `movies.rpf`, `core_bvh4`) |
+| **Sistema** | Windows 11 Pro 25H2 x64 (build 26200) |
 
-### Evolução técnica (Pass 13 → Pass 29)
+### Médias reais registradas em gameplay (`1920x1080`, Xbox Series S)
 
-- **Pass 13–14 (estabilidade/memória + `levels.rpf` no SSD):** instrumentação de stutter, sweep de recursos em rodízio, blocos de pool de textura `24 MiB` em GPUs ≤8 GB, overlay `C:\GTA6-SSD-Hot` (`fast=true`).
-- **Pass 15–17 (CPU/GPU + FSR 3.1 FG):** `HeapRanges` sparse-set, `WC_NO_BACK`, Wave32 de água, `VICTORY_ASK_FIRST=1`, `VICTORY_TEARING=1`, integração FidelityFX FSR 3.1 FG (`PrepareV2`, depth/motion vectors, HUDless UI separation).
-- **Pass 18 (FIFO do FSR 3.1 FG + limpeza da fila de texturas):**
-  - `fsr_fg.rs`: fila FIFO ordenada por submissão (`PENDING` → `Deferred::upscale_ids` → `SUBMITTED`) eliminando os dropouts recorrentes (`on` contínuo, `off=0`, `failed=0` em gameplay).
-  - `VICTORY_QUEUE_HOST_TEXTURES=0` e `VICTORY_TABLED_REREAD=1`: cortam milhões de escritas de RTV/DSV/UAV da `TextureQueue` (-95% na fila).
-  - `VICTORY_HEAP_RECHECK=1`: corrige terrenos pretos onde o jogo preenche descritores antes dos texels.
-- **Pass 19–22 (ports do `VIctory-SandBar` + streaming de VRAM):**
-  - `VICTORY_SUBMIT_FRAMES=2` e `VICTORY_SUBMIT_DEPTH=128` (`queue/behind.rs`): espera da thread do jogo no `Present` cai para `0,0 ms`.
-  - `VICTORY_STREAM_BOUND=1` (`texture.rs`, `shadow.rs`, `draw.rs`): economiza ~850 MiB de VRAM e corrige interiores/estradas pretas.
-  - `VICTORY_COMING_AT_SUBMIT=1` (`host.rs`): move `take_coming()` para o momento de `submit()`.
-  - `VICTORY_WINDOW_KB=512` + `VICTORY_WINDOW_TAILS=1` + `VICTORY_KEEP_SHOWN=1`.
-- **Pass 23–28 (`VIctory-xmem` `card_pool.rs` + estabilidade Vice City 8 GB + `WC_NO_BACK`):**
-  - `card_pool.rs`: empacota ~2.000 buffers/UAVs pequenos (`≤ 256 KiB`) em heaps de `4 MiB` (`D3D12`), eliminando ~310 MiB de desperdício de alinhamento no driver AMD, somado ao `let_go_idle()` em blocos (`AGED=32K`).
-  - `resource.rs` (`over_cap` 72%): step-down preventivo de texturas `512px → 256px` a partir de 72% do budget em GPUs ≤8 GB, mantendo Vice City drenando a `TextureQueue` até `0 due`.
-  - `VICTORY_HEAP_ROUND=256` (`draw.rs` / `descriptor/host.rs`): rodízio 1/64 a cada 4 passes com `changed`-only nos passes intermediários, além de tirar `device_removed()` de dentro do loop paralelo.
-  - `VICTORY_CARD_BUFFERS_MB=576` + `VICTORY_WC_NO_BACK_MIN_KB=512`: derrubou `relay_fetch` para `0,0 ms` e cortou `copyback_ms` pela metade.
-- **Pass 29 (Cache de spans no `heap_buffer_pass` + ports do `VIctory-xmem`):**
-  - **Cache incremental de spans em `BufferSweep` (`draw.rs`):** evita varrer todos os ~80.000 slots de `ranges.dense` e reconstruir o `HashMap` de ~4.400 cópias nos frames intermediários quando nenhum slot encolheu/trocou de sombra.
-  - **`look_at_holes()` em rodízio (`draw.rs`):** reduz em 94% a contenção no lock exclusivo `GUARDS.write()` a cada 16 passes, aliado a `VICTORY_UNWATCHED_FRAMES=4`.
-  - **Pool de reciclagem de readback (`texback.rs`, portado do `VIctory-xmem`):** recicla buffers `D3D12_HEAP_TYPE_READBACK` (`≤ 1 MiB`, limite de `32 MiB`) via `VICTORY_RECYCLE_READBACK=1` em vez de chamar `CreateCommittedResource`/destroy por submissão.
-  - **Fast paths (`texture.rs`, `descriptor/host.rs`):** `texture::forget` só varre `HOST_WRITTEN_AT` quando o recurso realmente estava escrito pelo host; `begun_before` evita clonar `View::Shader`.
-  - **Corte de contenção no runtime (`run.sh` do `VIctory-xmem`):** `VICTORY_CARD_AWAKE=0` (remove thread dummy contendendo lock de fila D3D12) e `VICTORY_TITLE_PRIORITIES=0` (evita threads do jogo estrangularem `victory-submit`/`relay`/OBS em CPU 6c).
+| Cenário / Métrica | Antes (Fork antigo VIctory / builds 4.2) | Agora (**KaynVI Port — AMD Edition v4.6**) |
+|---|---|---|
+| **FPS nativo (áreas abertas / padrão)** | 18–25 FPS (quedas frequentes com stutter) | **20–25 FPS estáveis** (GPU sobrando em `8–13 ms/frame`) |
+| **FPS com Frame Generation (FSR 2x)** | 30–40 FPS (engasgos e degradação com o tempo) | **40–50 FPS fluidos** (`35–45 FPS` em áreas densas de `7000+` draws) |
+| **Sessões longas (30–40+ min)** | Vazamento de VRAM/descritores → áudio estourava e caía para `9–15 FPS` | **Estável por 1h15+ contínuos** sem degradação de áudio nem queda de FPS |
+| **Entrada no mundo / FSR FG** | Tela preta piscando (`fg_proxy`/`fg_hudless`) ou crash `0x887A0006` | **Zero tela preta e zero crash** (`fg_proxy = off`, `fg_hudless = off`, `amd_leave_out = on`) |
+| **Menus, celular e mapa** | Travadas de 1–3s com `stream_budget = 2000` | **Abertura rápida** (`stream_budget = 3000` + fix de categorias pequenas de UI) |
+| **Upscaler recomendado (1080p)** | FSR Performance (imagem borrada) | **FSR Balanced / Quality** (muito mais nítido sem perder FPS, pois o gargalo é CPU) |
 
-### Estabilidade urbana (Pass 38)
+---
 
-Os ajustes de streaming, reaproveitamento de heaps e instrumentação de stutter do Pass 38 estão disponíveis no código. Com `VICTORY_STUTTER_PACING=1`, a recuperação de uma fila grande pode usar mais bytes, dentro do orçamento de memória, mas o passe normal mantém o limite de tempo configurado em `VICTORY_TEXTURE_STAGE_MS`. Uploads antecipados e bakes mantêm seus próprios limites.
+## ⚙️ Ajustes já incluídos nesta build (`options.ini`)
 
-Para comparar sessões na mesma rota, habilite `VICTORY_STUTTER_LOG=1` e mantenha `victory_gpu::host=info` no `RUST_LOG`. O evento `slow texture streaming pass` inclui o orçamento do passe e o slot mais demorado. O orçamento é verificado entre slots, então uma operação individual ainda pode excedê-lo.
+- `stream_budget = 3000` — evita atraso em mapa, celular e menus sem estourar os 8 GB de VRAM.
+- `fg_proxy = off` e `fg_hudless = off` — corrige o bug de tela preta piscando em loop no FSR Frame Generation em placas RDNA 3 (RX 7600).
+- `xess_fg = off` — mantém FSR 2x nativo (XeSS FG estoura os 8 GB de VRAM na RX 7600 e gera artefatos azuis).
+- `amd_leave_out = on` — evita crashes conhecidos em cutscenes/interiores na linha RX 7000/9000.
+- `heap_first_lane = on` — estabilidade de descritores em placas AMD.
+- `pipeline_wait = 8` — reduz travadas ao dirigir em alta velocidade.
+- `antilag2 = off` — evita conflito de frame pacing com o Frame Generation.
+- `gpu_debug = off` — alivia overhead de CPU em cenas com 7.000+ draw calls.
 
-## Métricas recentes
+> 💡 **Dica para placas de 8 GB VRAM:** feche navegadores (Chrome/Edge) enquanto joga para evitar que um Alt-Tab expulse texturas da VRAM para a RAM do sistema.
 
-Medições na RX 7600 com Ryzen 5 5600 e saída de 1664 × 936, feitas pelo script urbano de teste com o runtime compilado para essa CPU. A duração considera o intervalo entre a primeira e a última janela com mais de 1.000 draws por quadro; os passes citados abaixo foram contados nesse mesmo intervalo. Cada janela de telemetria agrega vários frames. Os percursos foram diferentes.
+---
 
-| Sessão | Intervalo de gameplay | FPS nativos medianos | p95 do tempo médio por janela | Pico VRAM local | Amostras acima do orçamento |
-|---|---:|---:|---:|---:|---:|
-| Pass 38 restaurado | 26m05s | 13,8 | 240 ms | 6.627 MiB | 1/353 |
-| Pass 38 com limite de tempo no streaming | 33m50s | 13,6 | 222 ms | 6.419 MiB | 0/576 |
+## 🙏 Créditos
 
-O DXGI informa o orçamento de memória local do processo. As amostras de VRAM incluem a sessão inteira. Os FPS da tabela são nativos. Na segunda sessão, 707 passes de streaming foram registrados; 13 tiveram um único slot de 500 ms ou mais (5 acima de 1 s, 3 acima de 2 s, máximo de 3.069 ms). A primeira sessão é anterior a essa instrumentação e não tem contagem comparável.
-
-O lançamento inclui um ajuste de contenção na tabela de staging de texturas, motivado pelos passes lentos da segunda sessão. O efeito desse ajuste ainda precisa ser medido em uma rota comparável.
-
-## Build
-
-```powershell
-cargo build --release --bin victory
-```
-
-Não rode `cargo test` no workspace inteiro em SSD pequeno sem espaço: `target/` cresce rápido.
-
-## Segurança / escopo
-
-- Sem arquivos do jogo.
-- Sem garantias de compatibilidade total.
-- Não usar este projeto para contornar proteção/DRM; o objetivo é pesquisa de compatibilidade e desempenho.
-
-## Créditos
-
-- [Marvisak/VIctory](https://github.com/Marvisak/VIctory) e contribuidores upstream.
-- [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD).
-- [SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar) (ideias de `SUBMIT_FRAMES`, `STREAM_BOUND`, `COMING_AT_SUBMIT`).
-- [k-qno1/VIctory-xmem](https://github.com/k-qno1/VIctory-xmem) (`card_pool`, reciclagem de readback e ajustes de contenção).
-- AMD FidelityFX SDK (componentes FSR/FG usados conforme licença do SDK).
+- Base de runtime e correções AMD: **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)** (v4.6) e projetos upstream da comunidade Larp.
+- Curadoria, testes ao vivo em RX 7600 8 GB, ajustes de estabilidade e empacotamento: **KaynVI**.

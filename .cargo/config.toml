@@ -1,7 +1,0 @@
-[alias]
-xtask = "run --quiet --package xtask --"
-
-[build]
-# Optimize all crates (page diffing, blake3, zlib-rs DirectStorage inflate, thin list translation)
-# for the host Zen 3 CPU (Ryzen 5 5600: AVX2, FMA, BMI2, LZCNT, POPCNT).
-rustflags = ["-C", "target-cpu=native"]
