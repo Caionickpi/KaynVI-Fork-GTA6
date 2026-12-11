@@ -1,0 +1,151 @@
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index c549e01..dece428 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -43,12 +43,16 @@ const MAGIC: &[u8; 8] = b"VICMAN01";
+ /// name follows from changes it.
+ const VERSION: &[u8] = b"warm-manifest-v1";
+ const IDENTITY: usize = 32;
++// Official Windows AMD v1.3.0 executable for 5abf5e339654. The residency
++// backport changes heap priority without changing host pipeline descriptions.
++const OFFICIAL_AMD_130_EXE: &str = "3091334a9097c313eb28a0be19cfec35e1af47aadd306cced4ac4c38ce66f179";
+ const HEADER: usize = MAGIC.len() + IDENTITY;
+ const RECORD: usize = 32;
+
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 15] = [
++const RUNTIME_ONLY: [&str; 16] = [
++    "LARP_RESIDENCY_ALIAS_POOL",
+     "LARP_PRELOAD",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+     "LARP_KEEP_DRAWN_PIPELINES",
+@@ -158,12 +162,26 @@ pub(crate) fn load() {
+         return;
+     };
+     let began = std::time::Instant::now();
+-    let Some(identity) = identity_now(dir) else { return };
++    let Some(parts) = identity_parts_now(dir) else { return };
++    let identity = parts.identity();
+     let path = dir.join(FILE);
+     let (entries, found) = match std::fs::read(&path) {
+         Ok(bytes) => match decode(&bytes, &identity) {
+             Some(entries) => (entries, "this build's"),
+-            None => (Entries::new(), "another build's, replaced at the next save"),
++            None => {
++                // Preserve every other identity input, including adapter and driver
++                // scope. Only the exact official base executable is eligible.
++                let entries = blake3::Hash::from_hex(OFFICIAL_AMD_130_EXE).ok().and_then(|official| {
++                    let previous = Parts { exe: *official.as_bytes(), ..parts };
++                    decode(&bytes, &previous.identity())
++                });
++                if let Some(entries) = entries {
++                    tracing::info!("pipeline warm manifest: reused compatible official AMD v1.3.0 entries");
++                    (entries, "compatible official build's")
++                } else {
++                    (Entries::new(), "another build's, replaced at the next save")
++                }
++            }
+         },
+         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+         Err(e) => {
+@@ -413,8 +431,8 @@ impl Parts {
+     }
+ }
+
+-/// This run's identity, `None` (no manifest) if the executable cannot be read.
+-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
++/// This run's identity inputs, `None` if the executable cannot be read.
++fn identity_parts_now(dir: &Path) -> Option<Parts> {
+     let exe = match exe_hash() {
+         Ok(exe) => exe,
+         Err(e) => {
+@@ -436,7 +454,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
+         env: blob_env(std::env::vars_os()),
+     };
+-    Some(parts.identity())
++    Some(parts)
+ }
+
+ /// The settings a translation runs with, as the shader cache's identity
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index 6c907ff..4dba854 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -405,6 +405,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement:
+             return Err(Why::NoHeap);
+         };
+         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
++        // The pool's members are the title's render targets and depth
++        // buffers; with a host copy each they are committed and tagged by
++        // `crate::resource` (`residency::for_texture_flags`), placed here
++        // they take their heap's priority, which is the system's default
++        // unless asked for (`residency::alias_pool`).
++        if crate::residency::alias_pool() {
++            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
++        }
+         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
+         held += desc.SizeInBytes;
+         heaps.push(heap);
+diff --git a/crates/larp-gpu/src/residency.rs b/crates/larp-gpu/src/residency.rs
+index 1ad9591..fe4ea01 100644
+--- a/crates/larp-gpu/src/residency.rs
++++ b/crates/larp-gpu/src/residency.rs
+@@ -105,6 +105,37 @@ pub(crate) fn enabled() -> bool {
+     })
+ }
+
++fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
++    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
++        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
++    })
++}
++
++/// Whether the shared alias pool's heaps (`crate::poolheap`, cards with a
++/// budget under 10 GiB) are tagged [`Priority::Critical`], as the committed
++/// render targets and depth buffers they stand for are
++/// (`LARP_RESIDENCY_ALIAS_POOL=1`, default on; needs
++/// `LARP_RESIDENCY_PRIORITY` on).
++///
++/// Left at the default priority, that heap (about 0.5 GiB of every pass's
++/// targets) ranks under the card buffer heaps and is what the system moves
++/// to the PC's memory when a new heap needs room: a kernel trace of a run
++/// on a card of 8 GB (issue #3789) shows a 512 MiB heap of aliased placed
++/// resources at the default class moved off the card for two new 128 MiB
++/// heaps of the high class, 22 failed moves back, and the wait for the card
++/// at 90 to 128 ms a frame from then on. Set the switch to 0 for comparison.
++pub(crate) fn alias_pool() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = enabled()
++            && std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref().is_none_or(|value| flag_asked(Some(value)));
++        if on {
++            tracing::info!("residency: the shared alias pool's heaps are kept at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
++        }
++        on
++    })
++}
++
+ /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
+ /// residency tier, or `None` to leave read-only/streamed textures at WDDM's
+ /// default `NORMAL` priority.
+@@ -220,6 +251,18 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn the_alias_pool_switch_is_off_unless_asked_for() {
++        use super::flag_asked;
++        assert!(!flag_asked(None));
++        for off in ["", "0", "off", "false", "no", "2", "maybe"] {
++            assert!(!flag_asked(Some(OsStr::new(off))), "{off:?} should leave the alias pool's priority alone");
++        }
++        for on in ["1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
++            assert!(flag_asked(Some(OsStr::new(on))), "{on:?} should ask for it");
++        }
++    }
++
+     #[test]
+     fn priority_ordering_stays_within_d3d12_guaranteed_range() {
+         let min = D3D12_RESIDENCY_PRIORITY_MINIMUM.0 as u32;

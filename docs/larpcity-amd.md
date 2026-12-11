@@ -1,0 +1,35 @@
+# Guia do KaynVI para LarpCity AMD no Windows
+
+## Preparar a instalação
+
+1. Use a edição Windows AMD **v1.3.0-amd**, commit `5abf5e339654a07935ed4b27d3a696c1d3f61f0c`, do [projeto LarpCity](https://git.larpcity.xyz/larpcity/larp/releases). Mantenha a pasta `Larp` e o jogo no SSD, conforme sua instalação.
+2. Execute `configure.cmd` e aponte para a pasta da instalação do jogo que contém `game_scarlett_master.exe`.
+3. Em `Larp\options.ini`, configure `stream_budget = 2700` e `frame_rate = 60` para reproduzir o perfil de teste do KaynVI.
+4. Abra pelo `series-s.cmd`. No menu de vídeo, selecione 1920×1080, FSR em Desempenho e geração de quadros 2×.
+
+## Compilar e aplicar o patch
+
+Instale Rust, Visual Studio Build Tools com C++ para desktop e o Windows SDK. Rode os comandos abaixo no PowerShell, a partir da raiz deste repositório.
+
+```powershell
+$patch = (Resolve-Path '.\patches\larpcity-v1.3.0-amd-residency.patch').Path
+git -c core.autocrlf=false clone --branch release/amd-v1.3.0 --single-branch https://git.larpcity.xyz/larpcity/larp.git larp-src
+Set-Location .\larp-src
+git -c core.autocrlf=false checkout --detach 5abf5e339654a07935ed4b27d3a696c1d3f61f0c
+git apply --check $patch
+git apply $patch
+$env:LARP_BUILD = 'v1.3.0-amd-kaynvi-residency'
+cargo build --locked --release -p larp
+```
+
+Se algum comando falhar, resolva o erro antes de continuar. O patch foi feito para esse commit, e os arquivos-fonte devem manter finais de linha LF para preservar a identidade do cache do DirectStorage.
+
+Com o jogo fechado, guarde uma cópia de `Larp\bin\larp.exe` e do arquivo `warm-manifest-v1.bin` encontrado dentro de `Larp\cache\pipelines`. Faça backup dos seus saves em `Larp\data\7952987A\saves` e do diretório `storage` ao lado. Copie **somente** o novo `target\release\larp.exe` para `Larp\bin\larp.exe`. Mantenha as DLLs, os shaders de substituição, o cache e os launchers da instalação de base.
+
+O caminho de reaproveitamento foi feito para o executável oficial Windows AMD v1.3.0 de SHA-256 `31DC46A7A7C46732B7B8BCA0A7E2EFE91008FC9C763ECA566B15E85564D41E4B`. Ele também depende do mesmo adaptador, driver, runtime e configurações. Em uma instalação nova, o cache é preenchido durante o uso.
+
+## Conferir e reverter
+
+- Abra pelo `series-s.cmd`. Em `Larp\logs\play.log`, procure a linha da prioridade do heap (`residency: the shared alias pool`) e `pipeline warm manifest: loaded`. A mensagem `reused compatible official AMD v1.3.0 entries` aparece quando a build reaproveita diretamente o manifesto oficial.
+- Compare FPS base, FPS com FG, VRAM e fluidez do mapa em uma rota conhecida antes de usar o perfil em live.
+- Para reverter, feche o jogo e restaure as cópias do executável original e do manifesto. Preserve os saves mais recentes.
