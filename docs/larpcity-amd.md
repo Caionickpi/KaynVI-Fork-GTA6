@@ -18,18 +18,22 @@ Set-Location .\larp-src
 git -c core.autocrlf=false checkout --detach 5abf5e339654a07935ed4b27d3a696c1d3f61f0c
 git apply --check $patch
 git apply $patch
+$bcpack = (Resolve-Path '.\crates\larp-formats\src\bcpack.rs').Path
+$source = [IO.File]::ReadAllText($bcpack)
+[IO.File]::WriteAllText($bcpack, ($source -replace '\r?\n', "`r`n"), [Text.UTF8Encoding]::new($false))
 $env:LARP_BUILD = 'v1.3.0-amd-kaynvi-residency'
 cargo build --locked --release -p larp
 ```
 
-Se algum comando falhar, resolva o erro antes de continuar. O patch foi feito para esse commit, e os arquivos-fonte devem manter finais de linha LF para preservar a identidade do cache do DirectStorage.
+Se algum comando falhar, resolva o erro antes de continuar. O patch foi feito para esse commit. A etapa acima reproduz os finais de linha CRLF de `bcpack.rs` incorporados no executável oficial AMD v1.3.0. Ela preserva a identidade do cache de DirectStorage dessa instalação. Preserve os finais de linha de todos os outros arquivos.
 
-Com o jogo fechado, guarde uma cópia de `Larp\bin\larp.exe` e do arquivo `warm-manifest-v1.bin` encontrado dentro de `Larp\cache\pipelines`. Faça backup dos seus saves em `Larp\data\7952987A\saves` e do diretório `storage` ao lado. Copie **somente** o novo `target\release\larp.exe` para `Larp\bin\larp.exe`. Mantenha as DLLs, os shaders de substituição, o cache e os launchers da instalação de base.
+Com o jogo fechado, guarde uma cópia de `Larp\bin\larp.exe` e do arquivo `warm-manifest-v1.bin` encontrado dentro de `Larp\cache\pipelines`. Guarde também o diretório `Larp\cache\dstorage` se quiser preservar os dados de leitura já acumulados. Faça backup dos seus saves em `Larp\data\7952987A\saves` e do diretório `storage` ao lado. Copie **somente** o novo `target\release\larp.exe` para `Larp\bin\larp.exe`. Mantenha as DLLs, os shaders de substituição, o cache e os launchers da instalação de base.
 
 O caminho de reaproveitamento foi feito para o executável oficial Windows AMD v1.3.0 de SHA-256 `31DC46A7A7C46732B7B8BCA0A7E2EFE91008FC9C763ECA566B15E85564D41E4B`. Ele também depende do mesmo adaptador, driver, runtime e configurações. Em uma instalação nova, o cache é preenchido durante o uso.
 
 ## Conferir e reverter
 
 - Abra pelo `series-s.cmd`. Em `Larp\logs\play.log`, procure a linha da prioridade do heap (`residency: the shared alias pool`) e `pipeline warm manifest: loaded`. A mensagem `reused compatible official AMD v1.3.0 entries` aparece quando a build reaproveita diretamente o manifesto oficial.
+- Se o log mostrar somente avisos, execute `$env:RUST_LOG = 'info'` no PowerShell antes de abrir o launcher nessa mesma sessão.
 - Compare FPS base, FPS com FG, VRAM e fluidez do mapa em uma rota conhecida antes de usar o perfil em live.
 - Para reverter, feche o jogo e restaure as cópias do executável original e do manifesto. Preserve os saves mais recentes.
