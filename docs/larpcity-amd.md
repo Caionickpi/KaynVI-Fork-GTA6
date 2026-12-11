@@ -5,7 +5,7 @@
 1. Use a edição Windows AMD **v1.3.0-amd**, commit `5abf5e339654a07935ed4b27d3a696c1d3f61f0c`, do [projeto LarpCity](https://git.larpcity.xyz/larpcity/larp/releases). Mantenha a pasta `Larp` e o jogo no SSD, conforme sua instalação.
 2. Execute `configure.cmd` e aponte para a pasta da instalação do jogo que contém `game_scarlett_master.exe`.
 3. Em `Larp\options.ini`, configure `stream_budget = 2700` e `frame_rate = 60` para reproduzir o perfil de teste do KaynVI.
-4. Abra pelo `series-s.cmd`. No menu de vídeo, selecione 1920×1080, FSR em Desempenho geração de quadros 2× e detalhes de textura em **1 level down**.
+4. Abra pelo `series-s.cmd`. No menu de vídeo, selecione 1920×1080, FSR em Desempenho, geração de quadros 2× e detalhes de textura em **1 level down**.
 
 ## Aplicar a atualização City AMD v1.0.0
 
